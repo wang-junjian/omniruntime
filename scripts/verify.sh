@@ -19,13 +19,16 @@ GO_LOG="$LOG_DIR/go.log"
 WEB_LOG="$LOG_DIR/web.log"
 UPSTREAM_LOG="$LOG_DIR/upstream.log"
 GO_BIN="$WORK_DIR/omniruntime"
+FIXTURE_WORKER_BIN="$WORK_DIR/omniruntime-fixture-worker"
 MODEL_DIR="$WORK_DIR/models"
 TASK_DIR="$WORK_DIR/tasks"
+ARTIFACT_DIR="$WORK_DIR/artifacts"
+RUNTIME_DIR="$WORK_DIR/runtime"
 MANIFEST_DIR="$WORK_DIR/manifests"
 UPSTREAM_PID=""
 FLOW_PID=""
 SUCCEEDED=0
-mkdir -p "$LOG_DIR" "$MODEL_DIR" "$TASK_DIR" "$MANIFEST_DIR"
+mkdir -p "$LOG_DIR" "$MODEL_DIR" "$TASK_DIR" "$ARTIFACT_DIR" "$RUNTIME_DIR" "$MANIFEST_DIR"
 : >"$GO_LOG"
 : >"$WEB_LOG"
 : >"$UPSTREAM_LOG"
@@ -73,8 +76,9 @@ go test ./...
 printf '[3/8] 运行 go vet ./...\n'
 go vet ./...
 
-printf '[4/8] 构建临时 Go 二进制\n'
+printf '[4/8] 构建临时 Go 与 fixture worker 二进制\n'
 go build -o "$GO_BIN" ./cmd/omniruntime
+go build -o "$FIXTURE_WORKER_BIN" ./cmd/omniruntime-fixture-worker
 
 printf '[5/8] 运行 pnpm lint\n'
 pnpm --dir "$ROOT_DIR/web" lint
@@ -114,9 +118,12 @@ node "$ROOT_DIR/scripts/upstream-fixture.mjs" --listen "127.0.0.1:$UPSTREAM_PORT
 UPSTREAM_PID=$!
 node "$ROOT_DIR/scripts/verify-flow.mjs" \
   --go-bin "$GO_BIN" \
+  --fixture-worker-bin "$FIXTURE_WORKER_BIN" \
   --manifest-dir "$MANIFEST_DIR" \
   --model-dir "$MODEL_DIR" \
   --task-dir "$TASK_DIR" \
+  --artifact-dir "$ARTIFACT_DIR" \
+  --runtime-dir "$RUNTIME_DIR" \
   --go-log "$GO_LOG" \
   --web-log "$WEB_LOG" \
   --go-port "$GO_PORT" \
@@ -127,6 +134,6 @@ FLOW_PID=$!
 wait "$FLOW_PID"
 FLOW_PID=""
 
-printf '阶段 0/1/2 默认验收全部通过。Go=%s Web=http://127.0.0.1:%s Upstream=%s\n' "$GO_URL" "$WEB_PORT" "$UPSTREAM_URL"
-printf '全程使用本地小文件，没有访问公网或下载真实大模型。\n'
+printf '阶段 0/1/2/3 默认验收全部通过。Go=%s Web=http://127.0.0.1:%s Upstream=%s\n' "$GO_URL" "$WEB_PORT" "$UPSTREAM_URL"
+printf '全程使用本地小文件和 fixture worker，没有访问公网、下载真实大模型或运行真实 ASR。\n'
 SUCCEEDED=1

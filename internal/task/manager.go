@@ -24,6 +24,8 @@ type Kind string
 const (
 	KindDownload Kind = "download"
 	KindDelete   Kind = "delete"
+	KindLoad     Kind = "load"
+	KindUnload   Kind = "unload"
 )
 
 // Status is the task state machine's public state.
@@ -63,17 +65,20 @@ type View struct {
 }
 
 // Spec describes a new task. Provider is interpreted by the control executor.
+// Options is deep-copied and held only in memory for the current Job.
 type Spec struct {
 	Kind       Kind
 	ModelID    string
 	Provider   string
 	BytesTotal int64
+	Options    json.RawMessage
 }
 
 // Job is one unit of executor work.
 type Job struct {
 	View     View
 	Provider string
+	Options  json.RawMessage
 }
 
 // ProgressFunc records the current total, never a delta.
@@ -107,6 +112,7 @@ type Config struct {
 type task struct {
 	view            View
 	provider        string
+	options         json.RawMessage
 	created         time.Time
 	lastPersistedAt time.Time
 	cancel          context.CancelFunc
@@ -209,7 +215,7 @@ func (m *Manager) Close() {
 
 // Enqueue durably creates a task before making it visible to workers and subscribers.
 func (m *Manager) Enqueue(spec Spec) (View, error) {
-	if spec.Kind != KindDownload && spec.Kind != KindDelete {
+	if !validKind(spec.Kind) {
 		return View{}, &Error{Code: "invalid_request", Message: "不支持的任务类型", ModelID: spec.ModelID}
 	}
 	if spec.BytesTotal < 0 {
@@ -226,6 +232,7 @@ func (m *Manager) Enqueue(spec Spec) (View, error) {
 			BytesTotal: spec.BytesTotal, CreatedAt: formatTime(now), UpdatedAt: formatTime(now),
 		},
 		provider: spec.Provider,
+		options:  bytes.Clone(spec.Options),
 		created:  now,
 	}
 
@@ -396,7 +403,7 @@ func (m *Manager) worker() {
 			continue
 		}
 		m.publishLocked(Event{Name: "task.updated", Task: viewPointer(t.view)})
-		job := Job{View: cloneView(t.view), Provider: t.provider}
+		job := Job{View: cloneView(t.view), Provider: t.provider, Options: bytes.Clone(t.options)}
 		ctx, cancel := context.WithCancel(m.ctx)
 		t.cancel = cancel
 		m.mu.Unlock()
@@ -596,7 +603,7 @@ func validateRecoveredView(view View, filename string) error {
 	if view.ID+".json" != filename {
 		return fmt.Errorf("task file %s does not match task ID", filename)
 	}
-	if view.Kind != KindDownload && view.Kind != KindDelete {
+	if !validKind(view.Kind) {
 		return fmt.Errorf("task file %s has invalid kind", filename)
 	}
 	switch view.Status {
@@ -614,6 +621,15 @@ func validateRecoveredView(view View, filename string) error {
 		return fmt.Errorf("task file %s has invalid updated_at", filename)
 	}
 	return nil
+}
+
+func validKind(kind Kind) bool {
+	switch kind {
+	case KindDownload, KindDelete, KindLoad, KindUnload:
+		return true
+	default:
+		return false
+	}
 }
 
 func newUUID() (string, error) {

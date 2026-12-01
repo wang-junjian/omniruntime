@@ -10,10 +10,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/wang-junjian/omniruntime/internal/artifact"
 	"github.com/wang-junjian/omniruntime/internal/control"
 	"github.com/wang-junjian/omniruntime/internal/download"
 	"github.com/wang-junjian/omniruntime/internal/manifest"
 	"github.com/wang-junjian/omniruntime/internal/model"
+	"github.com/wang-junjian/omniruntime/internal/runtime"
 	"github.com/wang-junjian/omniruntime/internal/task"
 )
 
@@ -179,7 +181,15 @@ func newServiceFixture(t *testing.T) serviceFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return serviceFixture{modelDir: modelDir, service: control.New(registry, manager, downloader, modelDir), tasks: manager}
+	artifacts, err := artifact.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtimeManager, err := runtime.NewManager(runtime.Config{ModelDir: modelDir, ArtifactDir: artifacts.Root(), RuntimeDir: t.TempDir()}, artifacts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return serviceFixture{modelDir: modelDir, service: control.New(registry, manager, runtimeManager, artifacts, downloader, modelDir), tasks: manager}
 }
 
 func serviceManifest() manifest.Manifest {

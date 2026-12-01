@@ -49,15 +49,6 @@
         "yue",
         "auto"
       ]
-    },
-    "vad": {
-      "type": "object"
-    },
-    "diarization": {
-      "type": "boolean"
-    },
-    "stream": {
-      "type": "boolean"
     }
   },
   "resources": {

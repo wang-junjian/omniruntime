@@ -54,6 +54,21 @@ export interface ModelView {
   manifest: Manifest;
   status: ModelStatus;
   files: FileView[];
+  runtime: RuntimeView;
+}
+
+export type RuntimeStatus = "stopped" | "loading" | "ready" | "unloading" | "failed";
+
+export interface RuntimeView {
+  status: RuntimeStatus;
+  model_instance_id?: string;
+  worker_version?: string;
+  load_ms?: number;
+  error?: {
+    code: string;
+    message: string;
+    model_id?: string;
+  };
 }
 
 export interface ModelListResponse {
@@ -191,6 +206,22 @@ function isManifest(value: unknown): value is Manifest {
   );
 }
 
+function isRuntimeView(value: unknown): value is RuntimeView {
+  return (
+    isRecord(value) &&
+    (value.status === "stopped" ||
+      value.status === "loading" ||
+      value.status === "ready" ||
+      value.status === "unloading" ||
+      value.status === "failed") &&
+    (value.model_instance_id === undefined || typeof value.model_instance_id === "string") &&
+    (value.worker_version === undefined || typeof value.worker_version === "string") &&
+    (value.load_ms === undefined || (typeof value.load_ms === "number" && value.load_ms >= 0)) &&
+    (value.error === undefined ||
+      (isRecord(value.error) && typeof value.error.code === "string" && typeof value.error.message === "string"))
+  );
+}
+
 function isModelView(value: unknown): value is ModelView {
   return (
     isRecord(value) &&
@@ -201,7 +232,8 @@ function isModelView(value: unknown): value is ModelView {
       value.status === "deleting" ||
       value.status === "download_failed") &&
     Array.isArray(value.files) &&
-    value.files.every(isFileView)
+    value.files.every(isFileView) &&
+    isRuntimeView(value.runtime)
   );
 }
 

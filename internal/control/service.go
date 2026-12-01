@@ -1,30 +1,38 @@
-// Package control composes model observations and asynchronous task execution.
+// Package control composes model observations, tasks, and runtime state.
 package control
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 
+	"github.com/wang-junjian/omniruntime/internal/artifact"
 	"github.com/wang-junjian/omniruntime/internal/download"
 	"github.com/wang-junjian/omniruntime/internal/manifest"
 	"github.com/wang-junjian/omniruntime/internal/model"
+	"github.com/wang-junjian/omniruntime/internal/runtime"
 	"github.com/wang-junjian/omniruntime/internal/task"
+	"github.com/wang-junjian/omniruntime/internal/worker"
 )
 
-// Service owns control-plane decisions. Registry and Manager remain the state owners.
+// Service owns control-plane decisions. Registry, Manager and Runtime remain state owners.
 type Service struct {
 	registry   *model.Registry
 	tasks      *task.Manager
+	runtime    *runtime.Manager
+	artifacts  *artifact.Store
 	downloader *download.Downloader
 	modelDir   string
 }
 
 // New creates the composed model control service.
-func New(registry *model.Registry, tasks *task.Manager, downloader *download.Downloader, modelDir string) *Service {
-	return &Service{registry: registry, tasks: tasks, downloader: downloader, modelDir: modelDir}
+func New(registry *model.Registry, tasks *task.Manager, rt *runtime.Manager, artifacts *artifact.Store, downloader *download.Downloader, modelDir string) *Service {
+	return &Service{registry: registry, tasks: tasks, runtime: rt, artifacts: artifacts, downloader: downloader, modelDir: modelDir}
 }
 
-// ListModels returns file truth overlaid with current task truth.
+// ListModels returns file truth overlaid with task and runtime truth.
 func (s *Service) ListModels() ([]model.ModelView, error) {
 	views, err := s.registry.List()
 	if err != nil {
@@ -32,6 +40,7 @@ func (s *Service) ListModels() ([]model.ModelView, error) {
 	}
 	for i := range views {
 		s.applyTaskState(&views[i])
+		s.applyRuntimeState(&views[i])
 	}
 	return views, nil
 }
@@ -43,6 +52,7 @@ func (s *Service) GetModel(id string) (model.ModelView, bool, error) {
 		return view, found, err
 	}
 	s.applyTaskState(&view)
+	s.applyRuntimeState(&view)
 	return view, true, nil
 }
 
@@ -51,6 +61,9 @@ func (s *Service) CreateDownload(modelID, provider string) (task.View, error) {
 	item, found := s.registry.Manifest(modelID)
 	if !found {
 		return task.View{}, &task.Error{Code: "model_not_found", Message: "模型不存在", ModelID: modelID}
+	}
+	if rt := s.runtime.View(modelID); rt.Status == runtime.StatusReady || rt.Status == runtime.StatusLoading || rt.Status == runtime.StatusUnloading {
+		return task.View{}, &task.Error{Code: "model_loaded", Message: "模型已加载或正在加载，禁止下载", ModelID: modelID}
 	}
 	selected, err := selectProvider(item.Source, provider)
 	if err != nil {
@@ -71,7 +84,47 @@ func (s *Service) CreateDelete(modelID string) (task.View, error) {
 	return s.tasks.Enqueue(task.Spec{Kind: task.KindDelete, ModelID: modelID})
 }
 
-// Execute runs a managed job and reports absolute progress through Manager.
+// LoadRequest contains model runtime options.
+type LoadRequest struct {
+	RuntimeOptions json.RawMessage `json:"runtime_options,omitempty"`
+}
+
+// CreateLoad validates files and creates a load task.
+func (s *Service) CreateLoad(modelID string, request LoadRequest) (task.View, error) {
+	item, found := s.registry.Manifest(modelID)
+	if !found {
+		return task.View{}, &task.Error{Code: "model_not_found", Message: "模型不存在", ModelID: modelID}
+	}
+	if item.Capability != manifest.CapabilityASR || item.Runtime != manifest.RuntimeONNX {
+		return task.View{}, &task.Error{Code: "capability_unsupported", Message: "该模型不是 ONNX ASR", ModelID: modelID}
+	}
+	if rt := s.runtime.View(modelID); rt.Status == runtime.StatusReady {
+		return task.View{}, &task.Error{Code: "instance_conflict", Message: "模型已加载", ModelID: modelID}
+	}
+	view, _, err := s.registry.Get(modelID)
+	if err != nil {
+		return task.View{}, err
+	}
+	if view.Status != model.StatusDownloaded {
+		return task.View{}, &task.Error{Code: "model_not_downloaded", Message: "模型文件未完整下载", ModelID: modelID}
+	}
+	options, err := s.parseLoadOptions(item, request.RuntimeOptions)
+	if err != nil {
+		return task.View{}, err
+	}
+	data, _ := json.Marshal(options)
+	return s.tasks.Enqueue(task.Spec{Kind: task.KindLoad, ModelID: modelID, Options: data})
+}
+
+// CreateUnload creates an idempotent unload task.
+func (s *Service) CreateUnload(modelID string) (task.View, error) {
+	if _, found := s.registry.Manifest(modelID); !found {
+		return task.View{}, &task.Error{Code: "model_not_found", Message: "模型不存在", ModelID: modelID}
+	}
+	return s.tasks.Enqueue(task.Spec{Kind: task.KindUnload, ModelID: modelID})
+}
+
+// Execute runs a managed job and reports progress through Manager.
 func (s *Service) Execute(ctx context.Context, job task.Job, progress task.ProgressFunc) error {
 	switch job.View.Kind {
 	case task.KindDownload:
@@ -81,7 +134,32 @@ func (s *Service) Execute(ctx context.Context, job task.Job, progress task.Progr
 		if !found {
 			return &task.Error{Code: "model_not_found", Message: "模型不存在", ModelID: job.View.ModelID}
 		}
+		if err := s.runtime.Unload(ctx, job.View.ModelID); err != nil {
+			return &task.Error{Code: "worker_crashed", Message: "删除前停止 worker 失败", ModelID: job.View.ModelID}
+		}
 		return deleteModelFiles(ctx, s.modelDir, item)
+	case task.KindLoad:
+		item, found := s.registry.Manifest(job.View.ModelID)
+		if !found {
+			return &task.Error{Code: "model_not_found", Message: "模型不存在", ModelID: job.View.ModelID}
+		}
+		view, _, err := s.registry.Get(job.View.ModelID)
+		if err != nil {
+			return err
+		}
+		if view.Status != model.StatusDownloaded {
+			return &task.Error{Code: "model_not_downloaded", Message: "模型文件未完整下载", ModelID: job.View.ModelID}
+		}
+		var options worker.LoadOptions
+		if len(job.Options) > 0 {
+			if err := json.Unmarshal(job.Options, &options); err != nil {
+				return &task.Error{Code: "invalid_request", Message: "加载选项无效", ModelID: job.View.ModelID}
+			}
+		}
+		_, err = s.runtime.Load(ctx, item, options)
+		return err
+	case task.KindUnload:
+		return s.runtime.Unload(ctx, job.View.ModelID)
 	default:
 		return &task.Error{Code: "invalid_request", Message: "不支持的任务类型", ModelID: job.View.ModelID}
 	}
@@ -89,10 +167,15 @@ func (s *Service) Execute(ctx context.Context, job task.Job, progress task.Progr
 
 func (s *Service) applyTaskState(view *model.ModelView) {
 	if kind, active := s.tasks.ActiveKind(view.Manifest.ID); active {
-		if kind == task.KindDownload {
+		switch kind {
+		case task.KindDownload:
 			view.Status = model.StatusDownloading
-		} else {
+		case task.KindDelete:
 			view.Status = model.StatusDeleting
+		case task.KindLoad:
+			view.Status = model.StatusDownloaded
+		case task.KindUnload:
+			view.Status = model.StatusDownloaded
 		}
 		return
 	}
@@ -104,6 +187,46 @@ func (s *Service) applyTaskState(view *model.ModelView) {
 		return
 	}
 	view.Status = model.StatusNotDownloaded
+}
+
+func (s *Service) applyRuntimeState(view *model.ModelView) {
+	view.Runtime = s.runtime.View(view.Manifest.ID)
+}
+
+func (s *Service) parseLoadOptions(item manifest.Manifest, raw json.RawMessage) (worker.LoadOptions, error) {
+	options := worker.LoadOptions{LanguageHint: "auto"}
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+		return options, nil
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	var input map[string]json.RawMessage
+	if err := decoder.Decode(&input); err != nil {
+		return options, &task.Error{Code: "invalid_request", Message: "runtime_options 必须是对象", ModelID: item.ID}
+	}
+	for key := range input {
+		if _, ok := item.RuntimeOptionsSchema[key]; !ok {
+			return options, &task.Error{Code: "capability_unsupported", Message: fmt.Sprintf("不支持的 runtime option: %s", key), ModelID: item.ID}
+		}
+	}
+	if value, ok := input["language_hint"]; ok {
+		var hint string
+		if err := json.Unmarshal(value, &hint); err != nil {
+			return options, &task.Error{Code: "invalid_request", Message: "language_hint 必须是字符串", ModelID: item.ID}
+		}
+		valid := false
+		for _, language := range []string{"auto", "zh", "en", "ja", "ko", "yue"} {
+			if hint == language {
+				valid = true
+				break
+			}
+		}
+		if !valid {
+			return options, &task.Error{Code: "invalid_request", Message: "language_hint 不在允许列表中", ModelID: item.ID}
+		}
+		options.LanguageHint = hint
+	}
+	return options, nil
 }
 
 func selectProvider(source manifest.Source, requested string) (string, error) {

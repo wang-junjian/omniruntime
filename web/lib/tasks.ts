@@ -1,7 +1,7 @@
 import { isRecord, requestJSON } from "@/lib/api";
 
 export type Provider = "huggingface" | "modelscope";
-export type TaskKind = "download" | "delete";
+export type TaskKind = "download" | "delete" | "load" | "unload";
 export type TaskStatus = "queued" | "running" | "succeeded" | "failed" | "cancelled";
 
 export interface TaskError {
@@ -43,7 +43,7 @@ export function isTaskView(value: unknown): value is TaskView {
     isRecord(value) &&
     typeof value.id === "string" &&
     value.id.length > 0 &&
-    (value.kind === "download" || value.kind === "delete") &&
+    (value.kind === "download" || value.kind === "delete" || value.kind === "load" || value.kind === "unload") &&
     (value.status === "queued" ||
       value.status === "running" ||
       value.status === "succeeded" ||
@@ -99,6 +99,19 @@ export async function createDownload(modelID: string, provider?: Provider): Prom
 
 export async function deleteModel(modelID: string): Promise<TaskView> {
   return parseTaskView(await requestJSON(`/api/models/${encodeURIComponent(modelID)}`, { method: "DELETE" }));
+}
+
+export async function loadModel(modelID: string, runtimeOptions?: Record<string, unknown>): Promise<TaskView> {
+  return parseTaskView(
+    await requestJSON(`/api/models/${encodeURIComponent(modelID)}/load`, {
+      method: "POST",
+      body: JSON.stringify(runtimeOptions ? { runtime_options: runtimeOptions } : {}),
+    }),
+  );
+}
+
+export async function unloadModel(modelID: string): Promise<TaskView> {
+  return parseTaskView(await requestJSON(`/api/models/${encodeURIComponent(modelID)}/unload`, { method: "POST", body: "{}" }));
 }
 
 export async function cancelTask(taskID: string): Promise<TaskView> {

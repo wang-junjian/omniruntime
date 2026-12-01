@@ -17,7 +17,11 @@ function parseArgs(args) {
 }
 
 const options = parseArgs(process.argv.slice(2));
-for (const name of ["go-bin", "manifest-dir", "model-dir", "task-dir", "go-log", "web-log", "go-port", "web-port", "upstream-url", "web-server"]) {
+for (const name of [
+  "go-bin", "fixture-worker-bin", "manifest-dir", "model-dir", "task-dir",
+  "artifact-dir", "runtime-dir", "go-log", "web-log", "go-port", "web-port",
+  "upstream-url", "web-server",
+]) {
   if (!options[name]) {
     throw new Error(`缺少 --${name}`);
   }
@@ -39,6 +43,9 @@ async function startGo() {
       "-manifest-dir", options["manifest-dir"],
       "-model-dir", options["model-dir"],
       "-task-dir", options["task-dir"],
+      "-artifact-dir", options["artifact-dir"],
+      "-runtime-dir", options["runtime-dir"],
+      "-fixture-worker-binary", options["fixture-worker-bin"],
       "-huggingface-base-url", upstreamURL,
       "-modelscope-base-url", upstreamURL,
     ],
@@ -142,6 +149,14 @@ async function createDelete(baseURL = goURL) {
   return (await jsonRequest(baseURL, "/api/models/tiny-fixture-onnx", { method: "DELETE", expected: 202 })).payload;
 }
 
+async function createLoad(baseURL = goURL) {
+  return (await jsonRequest(baseURL, "/api/models/tiny-fixture-onnx/load", { method: "POST", body: {}, expected: 202 })).payload;
+}
+
+async function createUnload(baseURL = goURL) {
+  return (await jsonRequest(baseURL, "/api/models/tiny-fixture-onnx/unload", { method: "POST", body: {}, expected: 202 })).payload;
+}
+
 async function waitTask(id, expected = "succeeded", baseURL = goURL) {
   const deadline = Date.now() + taskTimeout;
   let task;
@@ -180,6 +195,10 @@ function assertDownloaded(view) {
     assert.equal(file.verified, true);
     assert.ok(file.size_bytes > 0);
   }
+}
+
+function assertRuntime(view, status) {
+  assert.equal(view.runtime.status, status, `runtime 状态应为 ${status}: ${JSON.stringify(view.runtime)}`);
 }
 
 async function controlUpstream(settings) {
@@ -262,6 +281,48 @@ async function exists(filename) {
   }
 }
 
+function makeWAV(sampleRate = 16000, channels = 1, bits = 16, seconds = 1) {
+  const samples = sampleRate * seconds * channels;
+  const dataSize = samples * (bits / 8);
+  const buffer = Buffer.alloc(44 + dataSize);
+  buffer.write("RIFF", 0);
+  buffer.writeUInt32LE(36 + dataSize, 4);
+  buffer.write("WAVE", 8);
+  buffer.write("fmt ", 12);
+  buffer.writeUInt32LE(16, 16);
+  buffer.writeUInt16LE(1, 20);
+  buffer.writeUInt16LE(channels, 22);
+  buffer.writeUInt32LE(sampleRate, 24);
+  buffer.writeUInt32LE(sampleRate * channels * (bits / 8), 28);
+  buffer.writeUInt16LE(channels * (bits / 8), 32);
+  buffer.writeUInt16LE(bits, 34);
+  buffer.write("data", 36);
+  buffer.writeUInt32LE(dataSize, 40);
+  for (let index = 0; index < samples; index += 1) {
+    const value = Math.sin(index / 20) * 10000;
+    buffer.writeInt16LE(Math.round(value), 44 + index * 2);
+  }
+  return buffer;
+}
+
+async function transcribe(baseURL, wavBuffer, { expected = 200, responseFormat = "verbose_json" } = {}) {
+  const form = new FormData();
+  form.append("model", "tiny-fixture-onnx");
+  form.append("file", new Blob([wavBuffer], { type: "audio/wav" }), "input.wav");
+  form.append("response_format", responseFormat);
+  const response = await fetch(`${baseURL}/v1/audio/transcriptions`, {
+    method: "POST",
+    body: form,
+    signal: AbortSignal.timeout(10000),
+  });
+  const contentType = response.headers.get("content-type") ?? "";
+  const payload = contentType.includes("text/plain")
+    ? { text: await response.text() }
+    : await response.json().catch(() => null);
+  assert.equal(response.status, expected, `transcribe: ${JSON.stringify(payload)}`);
+  return { response, payload };
+}
+
 async function main() {
   await waitForServer(`${upstreamURL}/_fixture/state`);
   await startGo();
@@ -271,6 +332,7 @@ async function main() {
   assert.equal(senseVoice.status, "not_downloaded");
   assert.equal(senseVoice.manifest.source.revision, "2365baeacb507f821a0c8120fcee3d484dba7a07");
   assert.equal((await getModel()).status, "not_downloaded");
+  assertRuntime(await getModel(), "stopped");
 
   const events = await new SSEClient(goURL).open();
   const first = await createDownload();
@@ -334,19 +396,85 @@ async function main() {
   const method = await jsonRequest(goURL, "/api/models/tiny-fixture-onnx", { method: "PUT", expected: 405 });
   assert.equal(method.response.headers.get("allow"), "GET, DELETE");
   assert.equal((await jsonRequest(goURL, "/api/tasks", { method: "POST", expected: 405 })).payload.error.code, "method_not_allowed");
-  assert.equal((await jsonRequest(goURL, "/api/models/tiny-fixture-onnx/load", { method: "POST", expected: 404 })).payload.error.code, "route_not_found");
+
+  task = await createLoad();
+  await waitTask(task.id);
+  const loadedView = await getModel();
+  assertDownloaded(loadedView);
+  assertRuntime(loadedView, "ready");
+  assert.ok(loadedView.runtime.model_instance_id, "加载后必须包含实例 ID");
+  assert.equal(loadedView.runtime.worker_version, "fixture-1.0");
+  const instanceID = loadedView.runtime.model_instance_id;
+  console.log("通过: fixture worker 加载和 RuntimeView ready。");
+
+  const wav = makeWAV();
+  const firstInfer = await transcribe(goURL, wav);
+  assert.ok(firstInfer.payload.text.includes("FIXTURE"), "fixture 文本必须包含 FIXTURE");
+  assert.equal(firstInfer.payload.runtime_metrics.model_instance_id, instanceID);
+  assert.equal(firstInfer.payload.runtime_metrics.implementation, "fixture-only");
+  assert.ok(firstInfer.payload.runtime_metrics.input_audio_ms > 0);
+  assert.ok(firstInfer.payload.runtime_metrics.queue_ms >= 0);
+  assert.ok(firstInfer.payload.runtime_metrics.inference_ms >= 0);
+  assert.ok(firstInfer.payload.runtime_metrics.total_ms >= 0);
+  const secondInfer = await transcribe(goURL, wav);
+  assert.equal(secondInfer.payload.runtime_metrics.model_instance_id, instanceID, "两次推理必须复用同一实例");
+  console.log("通过: 两次同实例同步转写和 runtime_metrics。");
+
+  const textInfer = await transcribe(goURL, wav, { responseFormat: "text" });
+  assert.ok(textInfer.payload.text.includes("FIXTURE"));
+  console.log("通过: text response_format。");
+
+  const badWAV = makeWAV(8000, 1, 16);
+  const badAudio = await transcribe(goURL, badWAV, { expected: 422 });
+  assert.equal(badAudio.payload.error.code, "unsupported_audio_format");
+  console.log("通过: 非法 WAV 返回 unsupported_audio_format。");
+
+  task = await createUnload();
+  await waitTask(task.id);
+  assertRuntime(await getModel(), "stopped");
+  console.log("通过: 卸载后 runtime stopped。");
+
+  const artifactEntries = await readDirSafe(options["artifact-dir"]);
+  assert.equal(artifactEntries.length, 0, "请求结束后 artifact 必须清理");
+
+  task = await createDelete();
+  await waitTask(task.id);
+  assert.equal((await getModel()).status, "not_downloaded");
+  assertRuntime(await getModel(), "stopped");
+  console.log("通过: 删除已卸载模型。");
+
+  task = await createDownload();
+  await waitTask(task.id);
+  task = await createLoad();
+  await waitTask(task.id);
+  assertRuntime(await getModel(), "ready");
+  task = await createDelete();
+  await waitTask(task.id);
+  assert.equal((await getModel()).status, "not_downloaded");
+  assertRuntime(await getModel(), "stopped");
+  console.log("通过: 已加载模型 delete 先停止 worker 再删除文件。");
 
   await startWeb();
-  for (const [route, text] of [["/", "我的模型"], ["/tasks", "任务"]]) {
+  for (const [route, text] of [["/", "我的模型"], ["/tasks", "任务"], ["/playground", "Playground"]]) {
     const response = await fetch(`${webURL}${route}`);
     assert.equal(response.status, 200);
     assert.match(await response.text(), new RegExp(text));
   }
-  assert.equal((await getModel(webURL)).status, "downloaded");
+  assert.equal((await getModel(webURL)).status, "not_downloaded");
   const webEvents = await new SSEClient(webURL).open();
   task = await createDownload(webURL);
   assert.equal((await webEvents.untilTerminal(task.id)).status, "succeeded");
   await webEvents.close();
+  task = await createLoad(webURL);
+  await waitTask(task.id, "succeeded", webURL);
+  const webLoaded = await getModel(webURL);
+  assertRuntime(webLoaded, "ready");
+  const webInfer = await transcribe(webURL, wav);
+  assert.ok(webInfer.payload.text.includes("FIXTURE"));
+  assert.equal(webInfer.payload.runtime_metrics.model_instance_id, webLoaded.runtime.model_instance_id);
+  console.log("通过: standalone Playground、同源 /v1 multipart 和 fixture 转写。");
+  task = await createUnload(webURL);
+  await waitTask(task.id, "succeeded", webURL);
   const unknownPath = path.join(options["model-dir"], "tiny-fixture-onnx", "unknown.bin");
   await mkdir(path.dirname(unknownPath), { recursive: true });
   await writeFile(unknownPath, "preserve unknown content");
@@ -358,12 +486,21 @@ async function main() {
     assert.equal(await exists(path.join(options["model-dir"], "tiny-fixture-onnx", declared)), false);
   }
   assert.equal((await getModel(webURL)).status, "not_downloaded");
-  console.log("通过: 404/405、standalone 模型页/任务页、同源 REST、SSE 和保留未知文件的删除。");
+  console.log("通过: standalone 模型页/任务页、同源 REST、SSE 和保留未知文件的删除。");
+}
+
+async function readDirSafe(dir) {
+  try {
+    const { readdir } = await import("node:fs/promises");
+    return await readdir(dir);
+  } catch {
+    return [];
+  }
 }
 
 try {
   await main();
-  console.log("阶段 2 真实本地集成验收全部通过。");
+  console.log("阶段 2/3 真实本地集成验收全部通过。未运行真实 ASR。");
 } finally {
   await stopWeb();
   await stopGo("SIGKILL");

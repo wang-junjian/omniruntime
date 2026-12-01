@@ -1,8 +1,10 @@
 # OmniRuntime
 
-OmniRuntime 是本机 AI 模型运行时。当前实现阶段 0 契约、阶段 1 基础骨架和阶段 2 模型管理。
+OmniRuntime 是本机 AI 模型运行时。当前实现阶段 0 契约、阶段 1 基础骨架、阶段 2 模型管理和阶段 3 第一个真实推理闭环。
 
-服务可以读取真实 manifest，校验文件大小和 SHA-256，从 Hugging Face 或 ModelScope 下载固定 revision 文件，管理异步下载与删除任务，并通过 SSE 发布进度。模型加载、卸载、搜索、worker、推理和 Playground 尚未实现。
+服务可以读取真实 manifest，校验文件大小和 SHA-256，从 Hugging Face 或 ModelScope 下载固定 revision 文件，管理异步下载/加载/卸载/删除任务，并通过 SSE 发布进度。已加载的 ONNX ASR 模型通过独立 Go+cgo worker 调用 sherpa-onnx C API，支持 `POST /v1/audio/transcriptions` 和 Playground WAV 上传。
+
+未配置真实 worker 时模型管理仍可用，load 返回 `worker_unavailable`。fixture worker 仅用于离线验收，返回带 `FIXTURE` 的确定性文本。
 
 ## 目录
 
@@ -13,6 +15,10 @@ internal/model        注册表和正式文件观察
 internal/task         任务状态机、持久化、取消和订阅
 internal/download     真实 HTTP 下载和校验发布
 internal/control      模型与任务控制服务
+internal/runtime      常驻 worker、推理队列和进程生命周期
+internal/worker       worker HTTP 协议、client 和服务器
+internal/artifact     UUID 输入 artifact 和完整性校验
+internal/wav          严格 PCM WAV 解码
 internal/httpapi      REST 和 SSE 路由
 models/manifests      模型 manifest
 docs                  设计、worker 协议和 OpenAPI
@@ -46,6 +52,12 @@ go run ./cmd/omniruntime
 | `-task-dir` | `data/tasks` | 每任务 JSON 文件目录 |
 | `-download-workers` | `1` | 并发任务 worker 数 |
 | `-task-queue-capacity` | `8` | 排队任务上限 |
+| `-artifact-dir` | `data/artifacts` | 输入音频 artifact 根目录 |
+| `-runtime-dir` | `data/runtime` | worker 诊断和运行目录 |
+| `-worker-binary` | 空 | 真实 ONNX worker 可执行文件路径 |
+| `-fixture-worker-binary` | 空 | fixture worker 可执行文件路径 |
+| `-max-concurrency` | `1` | 每实例并发推理数 |
+| `-queue-capacity` | `8` | 每实例排队推理请求数 |
 | `-huggingface-base-url` | `https://huggingface.co` | Hugging Face base URL |
 | `-modelscope-base-url` | `https://modelscope.cn` | ModelScope base URL |
 
@@ -76,12 +88,13 @@ OMNIRUNTIME_API_URL=http://127.0.0.1:8080 pnpm dev
 
 打开 `http://127.0.0.1:3000`。
 
-- **我的模型**创建下载和删除任务，显示活动任务进度、文件校验和真实错误。
+- **我的模型**创建下载、加载、卸载和删除任务，显示活动任务进度、文件校验、运行状态和真实错误。
 - **任务**列出持久化任务，支持取消 queued 或 running 任务。
+- **Playground**向已加载 ASR 实例上传 16 kHz 单声道 16-bit PCM WAV，显示真实文本、音频时长、queue/inference/total ms 和实现名称。
 - 下载源缺省时选择唯一可用源。两个源都存在时使用 Hugging Face。
-- 删除前需要确认。声明文件和该模型 partial 目录会删除，未知文件保留。
+- 删除前需要确认。已加载模型会先安全卸载。声明文件和该模型 partial 目录会删除，未知文件保留。
 
-浏览器只请求同源地址。Next.js rewrites 将 `/api/*`、`/healthz` 和 `/readyz` 转发到 `OMNIRUNTIME_API_URL`。standalone rewrites 在构建时固化。Go 地址变化后重新构建 Web。
+浏览器只请求同源地址。Next.js rewrites 将 `/api/*`、`/v1/*`、`/healthz` 和 `/readyz` 转发到 `OMNIRUNTIME_API_URL`。standalone rewrites 在构建时固化。Go 地址变化后重新构建 Web。
 
 ## API 操作
 
@@ -117,20 +130,39 @@ curl -i -X DELETE http://127.0.0.1:8080/api/models/sensevoice-small-onnx
 
 删除任务只处理 manifest 声明的文件、该模型 partial 目录和空目录。正式模型根目录中的未知文件会保留。活动任务冲突返回 409，有界队列满返回 429 `queue_full`。
 
+加载已下载模型，然后上传 16 kHz 单声道 16-bit PCM WAV。
+
+```sh
+curl -i -X POST http://127.0.0.1:8080/api/models/sensevoice-small-onnx/load \
+  -H 'Content-Type: application/json' \
+  --data '{"runtime_options":{"language_hint":"auto"}}'
+
+curl -i -X POST http://127.0.0.1:8080/v1/audio/transcriptions \
+  -F 'model=sensevoice-small-onnx' \
+  -F 'response_format=verbose_json' \
+  -F 'file=@/path/to/audio.wav'
+```
+
+`verbose_json` 返回真实实例 ID、实现名称、音频时长和 queue、inference、total 耗时。`language` 只接受与 load 配置一致的值。推理 `runtime_options` 只接受缺省、null 或空对象。重复、未知和未实现的 multipart 字段会返回错误。
+
+卸载模型。
+
+```sh
+curl -i -X POST http://127.0.0.1:8080/api/models/sensevoice-small-onnx/unload
+```
+
 订阅 SSE。
 
 ```sh
 curl -N http://127.0.0.1:8080/api/events
 ```
 
-事件类型为 `task.updated` 和 `system.notice`。任务事件携带完整 TaskView。连接建立会发送 REST 同步通知，空闲时发送 heartbeat 注释。服务不支持事件回放。客户端在连接、断开和收到系统通知后通过 REST 同步。
+事件类型为 `task.updated`、`runtime.updated` 和 `system.notice`。任务事件携带完整 TaskView。runtime 事件携带模型 ID 和 RuntimeView。连接建立会发送 REST 同步通知，空闲时发送 heartbeat 注释。服务不支持事件回放。客户端在连接、断开和收到系统通知后通过 REST 同步。
 
 以下路径仍为 planned，不会返回成功。
 
 - `GET /api/models/search`
-- `POST /api/models/{id}/load`
-- `POST /api/models/{id}/unload`
-- OpenAI 数据面和自定义音频流
+- OpenAI 聊天、TTS 和自定义音频流
 
 完整契约见 `docs/api/openapi.yaml`。
 
@@ -154,14 +186,23 @@ curl -N http://127.0.0.1:8080/api/events
 scripts/verify.sh
 ```
 
-默认验收不访问公网，也不下载真实大模型。它执行 gofmt 检查、`go test ./...`、`go vet ./...`、Go 构建、`pnpm lint`、`pnpm build` 和 OpenAPI YAML 引用检查。
+默认验收不访问公网，也不下载真实大模型。它执行 gofmt 检查、`go test ./...`、`go vet ./...`、Go 与 fixture worker 构建、`pnpm lint`、`pnpm build` 和 OpenAPI YAML 引用检查。
 
-脚本随后启动 Node 内置 HTTP 本地上游、真实 Go 和 standalone 服务。集成测试覆盖以下行为。
+Go 行为测试覆盖以下阶段 3 边界。
+
+- queue full、queue timeout 和 inference timeout 后的执行槽与 artifact 清理时机。
+- worker crash、load 失败与取消后的 reap，以及调用方已取消的 unload 仍完成进程和请求清理。
+- multipart 重复、未知、未实现和超限字段，以及 per-request runtime_options。
+- UUID artifact 目录、SHA-256、worker 协议关联和严格 WAV chunk 解析。
+
+脚本随后启动 Node 内置 HTTP 本地上游、真实 Go、fixture worker 和 standalone 服务。集成测试覆盖以下行为。
 
 - 首次异常断流后的有限重试和 Range 续传。
 - Hugging Face 和 ModelScope URL。
 - 下载、进度 SSE、REST 查询、取消后重试和删除。
 - 进程中断后的 `service_restarted` 与真实文件恢复。
+- fixture 常驻加载、两次同实例转写、真实 implementation 和耗时、非法 WAV、卸载与删除。
+- standalone Playground 和同源 `/v1` multipart 转发。
 - 模型页、任务页、同源 API 和 SSE 转发。
 - 404、405、Allow 头和删除时保留未知文件。
 
@@ -208,4 +249,36 @@ scripts/verify-real-download.sh
 
 真实 manifest 固定 revision `2365baeacb507f821a0c8120fcee3d484dba7a07`。两个声明文件总计 239,549,735 字节。仓库不包含模型权重，默认测试不访问公网。
 
-2026-12-01 已完成真实 Hugging Face 下载、两个文件的 SHA-256 校验和删除验收。实际环境、命令和结果见 [阶段 2 验收记录](docs/acceptance/002-model-management.md)。本阶段仍未执行模型加载或推理。
+2026-12-01 已完成真实 Hugging Face 下载、两个文件的 SHA-256 校验和删除验收。实际环境、命令和结果见 [阶段 2 验收记录](docs/acceptance/002-model-management.md)。
+
+## 真实 SenseVoice ONNX ASR 验收
+
+准备官方 sherpa-onnx v2.0.3 包并构建独立 worker。
+
+```sh
+scripts/fetch-sherpa-onnx.sh
+scripts/build-onnx-worker.sh
+```
+
+构建脚本把包内 `include` 和 `lib` 的绝对路径写入 cgo 参数，并设置绝对 LC_RPATH。默认 stub worker 不需要 sherpa-onnx。
+
+提供本地 WAV 和必须出现在识别文本中的参考片段，单独运行真实验收。
+
+```sh
+OMNIRUNTIME_REAL_WAV=/path/to/audio.wav \
+OMNIRUNTIME_REAL_EXPECTED_TEXT='参考文本' \
+scripts/verify-real-onnx-asr.sh
+```
+
+脚本默认下载真实模型。如果模型已经下载，可通过 `OMNIRUNTIME_REAL_MODEL_DIR` 指定包含 `sensevoice-small-onnx/` 的模型根目录。Go 和真实 worker 仍会重新校验文件，脚本只跳过公网下载。
+
+```sh
+OMNIRUNTIME_REAL_MODEL_DIR=/path/to/models \
+OMNIRUNTIME_REAL_WAV=/path/to/audio.wav \
+OMNIRUNTIME_REAL_EXPECTED_TEXT='参考文本' \
+scripts/verify-real-onnx-asr.sh
+```
+
+脚本执行两次同实例推理，断言文本、实现和指标，并在卸载后检查 worker PID 退出、runtime stopped 和 artifact 清理。任何断言或等待超时都会失败。默认验收不会调用此脚本。
+
+2026-12-01 已通过真实 SenseVoice 两次同实例 REST 转写、卸载进程回收和 Chrome Playground 上传。实际音频、文本、耗时、公网下载失败记录和截图见 [阶段 3 验收记录](docs/acceptance/003-onnx-asr.md)。

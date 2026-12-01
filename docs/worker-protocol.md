@@ -1,6 +1,6 @@
 # OmniRuntime worker 协议 v1
 
-状态：阶段 0 契约。本文件定义后续实现，不表示当前 Go 服务已经启动 worker 或支持推理。
+状态：阶段 3 已实现本机 HTTP/1.1 JSON 控制接口。WebSocket 流接口仍为后续契约。
 
 ## 1. 目的与边界
 
@@ -37,7 +37,7 @@
 
 请求和响应必须携带 `protocol_version`。实现按主版本判断兼容性。
 
-- 相同主版本的接收方忽略未知对象字段。
+- 本阶段 HTTP JSON 接收方拒绝未知对象字段、多个 JSON 值和超过 4 MiB 的响应。
 - 缺少必填字段时返回 `invalid_request`。
 - 不支持的主版本返回 `unsupported_protocol_version`。
 - 新增必填字段需要升级主版本。
@@ -132,7 +132,7 @@
 | `size_bytes` | 是 | 普通文件的实际字节数 |
 | `sha256` | 否 | 小写 SHA-256。声明后必须校验 |
 
-输入 artifact 由主服务创建并归属主服务。worker 只读，不能修改或删除输入。
+输入 artifact 由主服务创建并归属主服务。worker 只读，不能修改或删除输入。阶段 3 输入必须携带 SHA-256，worker 在 WAV 解码前校验请求 UUID、普通文件、大小和摘要。
 
 worker 将输出写入 `output_root/<model_instance_id>/<request_id>/`。文件先写入同目录的临时文件，关闭并校验后原子重命名。响应只能引用已经重命名的普通文件。主服务消费输出后删除对应请求目录。worker 不清理主服务输入。
 
@@ -154,9 +154,9 @@ health 同时报告进程存活、就绪状态和流接口能力。
   "runtimes": ["onnx"],
   "implementations": ["sherpa-onnx"],
   "active_requests": 1,
-  "queue_depth": 2,
+  "queue_depth": 0,
   "max_concurrency": 1,
-  "queue_capacity": 8,
+  "queue_capacity": 0,
   "limits": {
     "max_text_frame_bytes": 1048576,
     "max_binary_frame_bytes": 4194304,
@@ -173,7 +173,7 @@ health 同时报告进程存活、就绪状态和流接口能力。
 - `draining` 不再接受新实例，已有请求可完成或取消。
 - `unavailable` 不能执行推理。
 
-进程存活但尚未就绪时返回 `503`。主服务启动阶段轮询 health，连续三次、每次间隔 1 秒的失败将实例标记为不可用。单次失败不触发重启。
+主服务启动阶段按配置的间隔轮询 health，直到 load 超时或进程退出。单次失败不触发重启。
 
 ### 6.2 `POST /v1/load`
 
@@ -194,8 +194,9 @@ health 同时报告进程存活、就绪状态和流接口能力。
     "num_threads": 4,
     "provider": "cpu",
     "max_concurrency": 1,
-    "queue_capacity": 8
-  }
+    "queue_capacity": 0
+  },
+  "runtime_options": {"language_hint": "auto"}
 }
 ```
 
@@ -213,10 +214,12 @@ unload 只增加通用字段和 `wait_for_requests`。
 }
 ```
 
-- `wait_for_requests: false` 取消排队和执行中的请求，然后释放模型。
-- `wait_for_requests: true` 停止接收新请求，等待已有请求结束后释放模型。
+- `wait_for_requests: false` 标记 draining 并请求取消执行中的请求。
+- 本阶段主服务发送 false。unload 响应只表示取消已请求，不表示原生 decode 已停止。
+- 主服务随后 kill 并 Wait worker。操作系统在进程退出时释放原生资源。
+- worker 只有在全部 HTTP 处理器退出后才调用 `Engine.Close`，不会与 active native decode 并发销毁 recognizer。
 
-结果包含 `cancelled_request_ids`。重复卸载同一实例返回相同成功结果。卸载后旧实例 ID 不能重新 load。
+结果包含已请求取消的 `cancelled_request_ids`。主服务对不存在的实例幂等返回成功。已进入 draining 的 worker 不接受新的控制操作。
 
 ### 6.4 `POST /v1/infer`
 
@@ -241,11 +244,7 @@ unload 只增加通用字段和 `wait_for_requests`。
     "response_format": "verbose_json",
     "language": "zh"
   },
-  "runtime_options": {
-    "language_hint": "zh",
-    "vad": {"enabled": true},
-    "diarization": false
-  },
+  "runtime_options": {},
   "deadlines": {
     "queue_timeout_ms": 5000,
     "inference_timeout_ms": 60000
@@ -254,6 +253,7 @@ unload 只增加通用字段和 `wait_for_requests`。
 ```
 
 `standard_options` 只包含 OpenAI 或主服务公共 API 已定义的标准字段。模型扩展参数只放入 `runtime_options`。worker 不自行发明公共标准字段。
+本阶段 `language` 必须与 load 的 `language_hint` 一致，推理 `runtime_options` 只接受 null 或空对象。主服务计算公开响应的 `queue_ms`，worker 计算 `inference_ms`。
 
 `input` 按 capability 使用对应字段。
 
@@ -300,7 +300,7 @@ cancel 使用通用字段，并增加 `target_request_id`。
 
 取消排队请求时从队列删除。取消执行中请求时尽快停止计算。不能中断原生引擎时，worker 丢弃结果并报告取消已请求，最终状态仍为 `cancelled`。
 
-结果包含 `state`，取值为 `cancelled`、`already_completed` 或 `not_found`。重复取消返回相同终态，不产生第二次副作用。
+结果包含 `state`，取值为 `cancelled` 或 `not_found`。目标结束后重复取消可返回 `not_found`。本阶段不保存已完成推理的取消状态。
 
 ## 7. WebSocket `stream`
 
@@ -440,7 +440,7 @@ worker 将 `additional_bytes` 加到当前额度。该值是增量，不是绝�
 
 ## 8. 并发、队列与超时
 
-每个模型实例有明确的 `max_concurrency` 和 `queue_capacity`。默认值分别为 1 和 8。主服务和 worker 都执行限制。
+每个模型实例有明确的 `max_concurrency` 和 `queue_capacity`。主服务默认值分别为 1 和 8。阶段 3 worker 固定为 1 和 0，只在主服务排队。
 
 - 执行中请求数不得超过 `max_concurrency`。
 - 排队请求数不得超过 `queue_capacity`。
@@ -449,6 +449,8 @@ worker 将 `additional_bytes` 加到当前额度。该值是增量，不是绝�
 - `inference_timeout_ms` 从开始执行起计算。
 - 主服务可设置更短的上游客户端超时，但重试必须沿用原 ID。
 - 超时请求进入取消流程，不能在超时响应后继续发布结果。
+- 主服务在调用方超时后仍等待 worker RPC 收敛，再释放执行槽、reservation 和输入 artifact。
+- unload 和 delete 通过 kill 加 Wait 结束无法取消的原生调用。
 
 推荐默认值为队列 5 秒、推理 60 秒、health 500 毫秒、load 120 秒、unload 30 秒。具体模型可在资源参数中收紧，不能无限延长。
 
@@ -460,14 +462,13 @@ worker 崩溃后执行以下步骤。
 
 1. 主服务将实例标记为不可用，并停止向其分配请求。
 2. 主服务将排队和执行中请求标记为 `worker_crashed`。
-3. 主服务清理该实例未消费的输出目录，保留诊断目录。
-4. 主服务重新验证 manifest 和模型文件。
-5. 需要恢复时启动新进程，并使用新的 `model_instance_id` 执行 load。
+3. 主服务等待 worker RPC 收敛，再清理该实例的输入 artifact，保留诊断文件。
+4. 后续显式 load 在创建任务前重新验证 manifest 和模型文件。
+5. 新 load 启动新进程，并使用新的 `model_instance_id`。
 6. 新实例 health 就绪前不接受推理。
 
-主服务不自动重放已经可能产生外部副作用的请求。当前推理协议没有副作用，客户端仍可显式使用原 `request_id` 和 `idempotency_key` 重试。worker 的结果缓存能防止重复执行时返回原结果。
-
-主服务自身重启后，先终止或重新接管子进程，再通过 health 和 load 重建真实实例状态。不能只根据数据库中的 loaded 标志宣布模型可用。
+主服务不自动重放已经可能产生外部副作用的请求。客户端需要显式创建新请求。
+主服务自身重启从空 runtime map 开始，不自动加载或重放。旧 worker 通过 stdin EOF 关闭，主服务不会把旧内存状态当成可用实例。
 
 ## 10. 背压、清理与资源上限
 
@@ -482,18 +483,17 @@ worker 必须为排队输入、未发送帧和输出文件设置上限。主服�
 
 ## 11. 幂等性
 
-load、infer、stream、cancel 和 unload 都使用 `idempotency_key`。首次请求的键与 `request_id` 相同。worker 至少在进程存续期间保存操作结果，主服务保存任务结果至少 24 小时。
+load、infer、stream、cancel 和 unload 都携带 `idempotency_key`。首次请求的键与 `request_id` 相同。
 
-相同 `model_instance_id` 下重复请求遵循以下规则。
+本阶段只实现以下语义。
 
-- 相同幂等键且请求体哈希相同，返回首次结果或当前进行中的同一操作。
-- 相同幂等键但请求体不同，返回 `idempotency_conflict`。
-- load 使用不同键但实例已存在时，只有 manifest、模型路径和资源参数完全一致才返回成功，否则返回 `instance_conflict`。
-- unload 和 cancel 重复执行返回相同终态。
-- 已完成的 infer 或 stream 重试返回缓存结果。流式结果缓存保留事件顺序和二进制 artifact，直到约定清理时间。
-- worker 重启可以丢弃内存缓存。主服务使用新实例 ID，不复用旧实例的缓存键。
+- 主服务为每次控制操作生成独立 UUID，worker 校验关联 ID。
+- 同一 worker 同时只执行一个 infer。第二个请求立即返回 `queue_full`。
+- 主服务对已经不存在的模型实例幂等 unload。
+- 不保存已完成的 load、infer、cancel 或 unload 结果，不实现请求体哈希缓存。
+- worker 重启使用新的 `model_instance_id`。主服务不自动重放推理。
 
-请求体哈希使用规范化 JSON 的 SHA-256。artifact 哈希包含 `root`、`path`、`size_bytes` 和可选 `sha256`。
+后续结果缓存和幂等冲突协议不属于阶段 3。
 
 ## 12. 错误码
 

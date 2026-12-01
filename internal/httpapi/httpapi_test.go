@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -16,11 +17,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/wang-junjian/omniruntime/internal/artifact"
 	"github.com/wang-junjian/omniruntime/internal/control"
 	"github.com/wang-junjian/omniruntime/internal/download"
 	"github.com/wang-junjian/omniruntime/internal/httpapi"
 	"github.com/wang-junjian/omniruntime/internal/manifest"
 	"github.com/wang-junjian/omniruntime/internal/model"
+	"github.com/wang-junjian/omniruntime/internal/runtime"
 	"github.com/wang-junjian/omniruntime/internal/task"
 )
 
@@ -232,7 +235,7 @@ func TestHTTPErrorsAndMethods(t *testing.T) {
 		{name: "cancel method", method: http.MethodGet, path: "/api/tasks/some-id/cancel", status: 405, code: "method_not_allowed", allow: http.MethodPost},
 		{name: "events method", method: http.MethodPost, path: "/api/events", status: 405, code: "method_not_allowed", allow: http.MethodGet},
 		{name: "unimplemented search is not successful", method: http.MethodGet, path: "/api/models/search", status: 404, code: "model_not_found", modelID: "search"},
-		{name: "planned load is not registered", method: http.MethodPost, path: "/api/models/a-model/load", status: 404, code: "route_not_found"},
+		{name: "load with invalid JSON", method: http.MethodPost, path: "/api/models/a-model/load", status: 400, code: "invalid_request", modelID: "a-model"},
 		{name: "future inference route", method: http.MethodPost, path: "/v1/chat/completions", status: 404, code: "route_not_found"},
 		{name: "planned audio stream is not registered", method: http.MethodGet, path: "/v1/audio/stream", status: 404, code: "route_not_found"},
 	}
@@ -250,6 +253,87 @@ func TestHTTPErrorsAndMethods(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestTranscriptionMultipartValidationAndCleanup(t *testing.T) {
+	fixture := newAPIFixture(t, []manifest.Manifest{fixtureManifest("a-model")}, "http://127.0.0.1", false, 8)
+	baseFields := [][2]string{{"model", "a-model"}}
+	tests := []struct {
+		name   string
+		fields [][2]string
+		files  int
+		status int
+		code   string
+	}{
+		{name: "unknown field", fields: appendFields(baseFields, "unknown", "value"), files: 1, status: 400, code: "invalid_request"},
+		{name: "unimplemented prompt", fields: appendFields(baseFields, "prompt", "value"), files: 1, status: 422, code: "capability_unsupported"},
+		{name: "unimplemented stream", fields: appendFields(baseFields, "stream", "false"), files: 1, status: 422, code: "capability_unsupported"},
+		{name: "duplicate model", fields: appendFields(baseFields, "model", "a-model"), files: 1, status: 400, code: "invalid_request"},
+		{name: "duplicate language", fields: appendFields(baseFields, "language", "auto", "language", "auto"), files: 1, status: 400, code: "invalid_request"},
+		{name: "duplicate response format", fields: appendFields(baseFields, "response_format", "json", "response_format", "json"), files: 1, status: 400, code: "invalid_request"},
+		{name: "duplicate runtime options", fields: appendFields(baseFields, "runtime_options", "{}", "runtime_options", "{}"), files: 1, status: 400, code: "invalid_request"},
+		{name: "duplicate file", fields: baseFields, files: 2, status: 400, code: "invalid_request"},
+		{name: "field too large", fields: [][2]string{{"model", strings.Repeat("m", 1025)}}, files: 1, status: 400, code: "invalid_request"},
+		{name: "nonempty runtime options", fields: appendFields(baseFields, "runtime_options", `{"language_hint":"zh"}`), files: 1, status: 422, code: "capability_unsupported"},
+		{name: "empty runtime options value", fields: appendFields(baseFields, "runtime_options", ""), files: 1, status: 400, code: "invalid_request"},
+		{name: "null runtime options", fields: appendFields(baseFields, "runtime_options", " null \n"), files: 1, status: 409, code: "model_not_loaded"},
+		{name: "empty runtime options object", fields: appendFields(baseFields, "runtime_options", " {} "), files: 1, status: 409, code: "model_not_loaded"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			body, contentType := transcriptionBody(t, test.fields, test.files)
+			request, err := http.NewRequest(http.MethodPost, fixture.server.URL+"/v1/audio/transcriptions", body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			request.Header.Set("Content-Type", contentType)
+			response, err := http.DefaultClient.Do(request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer response.Body.Close()
+			assertAPIError(t, response, test.status, test.code, "")
+			entries, err := os.ReadDir(fixture.artifactRoot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(entries) != 0 {
+				t.Errorf("artifact entries remain: %+v", entries)
+			}
+		})
+	}
+}
+
+func appendFields(fields [][2]string, values ...string) [][2]string {
+	result := append([][2]string(nil), fields...)
+	for index := 0; index < len(values); index += 2 {
+		result = append(result, [2]string{values[index], values[index+1]})
+	}
+	return result
+}
+
+func transcriptionBody(t *testing.T, fields [][2]string, files int) (*bytes.Buffer, string) {
+	t.Helper()
+	body := &bytes.Buffer{}
+	writer := multipart.NewWriter(body)
+	for _, field := range fields {
+		if err := writer.WriteField(field[0], field[1]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for index := 0; index < files; index++ {
+		part, err := writer.CreateFormFile("file", "input.wav")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := part.Write([]byte("wav")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return body, writer.FormDataContentType()
 }
 
 func TestHealthAndReady(t *testing.T) {
@@ -272,8 +356,9 @@ func TestHealthAndReady(t *testing.T) {
 }
 
 type apiFixture struct {
-	server *httptest.Server
-	tasks  *task.Manager
+	server       *httptest.Server
+	tasks        *task.Manager
+	artifactRoot string
 }
 
 func newAPIFixture(t *testing.T, manifests []manifest.Manifest, upstream string, start bool, capacity int) apiFixture {
@@ -293,18 +378,26 @@ func newAPIFixtureWithRegistry(t *testing.T, registry *model.Registry, modelDir,
 	if err != nil {
 		t.Fatal(err)
 	}
-	service := control.New(registry, manager, downloader, modelDir)
+	artifacts, err := artifact.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtimeManager, err := runtime.NewManager(runtime.Config{ModelDir: modelDir, ArtifactDir: artifacts.Root(), RuntimeDir: t.TempDir()}, artifacts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service := control.New(registry, manager, runtimeManager, artifacts, downloader, modelDir)
 	if start {
 		if err := manager.Start(context.Background(), service); err != nil {
 			t.Fatal(err)
 		}
 	}
-	server := httptest.NewServer(httpapi.New(service, manager))
+	server := httptest.NewServer(httpapi.New(service, manager, runtimeManager, artifacts))
 	t.Cleanup(func() {
 		server.Close()
 		manager.Close()
 	})
-	return apiFixture{server: server, tasks: manager}
+	return apiFixture{server: server, tasks: manager, artifactRoot: artifacts.Root()}
 }
 
 func request(t *testing.T, method, url string, body io.Reader) *http.Response {

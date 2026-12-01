@@ -6,9 +6,18 @@ import { useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { formatBytes } from "@/lib/format";
-import { fetchModels, type ModelStatus, type ModelView } from "@/lib/models";
+import { fetchModels, type ModelStatus, type ModelView, type RuntimeStatus } from "@/lib/models";
 import { upsertTask } from "@/lib/task-cache";
-import { cancelTask, createDownload, deleteModel, fetchTasks, type Provider, type TaskView } from "@/lib/tasks";
+import {
+  cancelTask,
+  createDownload,
+  deleteModel,
+  fetchTasks,
+  loadModel,
+  unloadModel,
+  type Provider,
+  type TaskView,
+} from "@/lib/tasks";
 
 export function ModelList() {
   const queryClient = useQueryClient();
@@ -23,9 +32,17 @@ export function ModelList() {
     onSuccess: recordTask,
   });
   const deleteMutation = useMutation({ mutationFn: deleteModel, onSuccess: recordTask });
+  const loadMutation = useMutation({ mutationFn: loadModel, onSuccess: recordTask });
+  const unloadMutation = useMutation({ mutationFn: unloadModel, onSuccess: recordTask });
   const cancelMutation = useMutation({ mutationFn: cancelTask, onSuccess: recordTask });
-  const operationPending = downloadMutation.isPending || deleteMutation.isPending || cancelMutation.isPending;
-  const operationError = downloadMutation.error ?? deleteMutation.error ?? cancelMutation.error;
+  const operationPending =
+    downloadMutation.isPending ||
+    deleteMutation.isPending ||
+    loadMutation.isPending ||
+    unloadMutation.isPending ||
+    cancelMutation.isPending;
+  const operationError =
+    downloadMutation.error ?? deleteMutation.error ?? loadMutation.error ?? unloadMutation.error ?? cancelMutation.error;
   const tasks = tasksQuery.data?.tasks ?? [];
 
   return (
@@ -88,6 +105,8 @@ export function ModelList() {
                 operationPending={operationPending}
                 onDownload={(provider) => downloadMutation.mutate({ modelID: model.manifest.id, provider })}
                 onDelete={() => deleteMutation.mutate(model.manifest.id)}
+                onLoad={() => loadMutation.mutate(model.manifest.id)}
+                onUnload={() => unloadMutation.mutate(model.manifest.id)}
                 onCancel={(taskID) => cancelMutation.mutate(taskID)}
               />
             );
@@ -105,15 +124,28 @@ interface ModelRowProps {
   operationPending: boolean;
   onDownload: (provider?: Provider) => void;
   onDelete: () => void;
+  onLoad: () => void;
+  onUnload: () => void;
   onCancel: (taskID: string) => void;
 }
 
-function ModelRow({ model, activeTask, latestTask, operationPending, onDownload, onDelete, onCancel }: ModelRowProps) {
+function ModelRow({ model, activeTask, latestTask, operationPending, onDownload, onDelete, onLoad, onUnload, onCancel }: ModelRowProps) {
   const [provider, setProvider] = useState<"auto" | Provider>("auto");
   const actualBytes = model.files.reduce((total, file) => total + (file.present ? file.size_bytes : 0), 0);
   const expectedBytes = Object.values(model.manifest.file_integrity).reduce((total, file) => total + file.size_bytes, 0);
   const active = activeTask !== undefined || model.status === "downloading" || model.status === "deleting";
   const latestFailure = latestTask?.status === "failed" ? latestTask.error : undefined;
+  const runtimeReady = model.runtime.status === "ready";
+  const runtimeLoading = model.runtime.status === "loading";
+  const runtimeUnloading = model.runtime.status === "unloading";
+  const canLoad =
+    model.manifest.capability === "asr" &&
+    model.manifest.runtime === "onnx" &&
+    model.status === "downloaded" &&
+    (model.runtime.status === "stopped" || model.runtime.status === "failed") &&
+    !active;
+  const canUnload = runtimeReady && !active;
+  const runtimeLabel = runtimeStatusLabel(model.runtime.status);
 
   return (
     <li className="border-t border-line first:border-t-0">
@@ -123,7 +155,10 @@ function ModelRow({ model, activeTask, latestTask, operationPending, onDownload,
             <h2 className="text-base font-semibold break-words text-ink">{model.manifest.name}</h2>
             <code className="mt-1 block font-mono text-xs break-all text-muted">{model.manifest.id}</code>
           </div>
-          <Badge variant={model.status === "downloaded" ? "default" : "outline"}>{statusLabel(model.status)}</Badge>
+          <div className="flex flex-wrap items-center gap-2">
+            <Badge variant={model.status === "downloaded" ? "default" : "outline"}>{statusLabel(model.status)}</Badge>
+            <Badge variant={runtimeReady ? "default" : "outline"}>{runtimeLabel}</Badge>
+          </div>
         </div>
 
         <dl className="mt-5 grid grid-cols-2 gap-x-5 gap-y-4 md:grid-cols-4">
@@ -138,6 +173,20 @@ function ModelRow({ model, activeTask, latestTask, operationPending, onDownload,
           </div>
         </dl>
 
+        {model.runtime.model_instance_id ? (
+          <dl className="mt-4 grid grid-cols-2 gap-x-5 gap-y-4 md:grid-cols-4">
+            <ModelFact label="实例 ID" value={model.runtime.model_instance_id} mono />
+            <ModelFact label="Worker 版本" value={model.runtime.worker_version ?? "未知"} mono />
+            {model.runtime.load_ms !== undefined ? <ModelFact label="加载耗时" value={`${model.runtime.load_ms} ms`} /> : null}
+          </dl>
+        ) : null}
+
+        {model.runtime.error ? (
+          <div role="alert" className="mt-4 border-l-2 border-error bg-canvas px-3 py-3 text-xs text-error">
+            {model.runtime.error.code}：{model.runtime.error.message}
+          </div>
+        ) : null}
+
         <div className="mt-5 flex flex-wrap items-center gap-2 border-t border-line pt-4">
           <label className="sr-only" htmlFor={`provider-${model.manifest.id}`}>下载源</label>
           <select
@@ -145,22 +194,36 @@ function ModelRow({ model, activeTask, latestTask, operationPending, onDownload,
             aria-label={`${model.manifest.name} 下载源`}
             value={provider}
             onChange={(event) => setProvider(event.target.value as "auto" | Provider)}
-            disabled={active || operationPending}
+            disabled={active || operationPending || runtimeReady || runtimeLoading || runtimeUnloading}
             className="h-8 border border-line bg-panel px-2 text-xs text-ink disabled:opacity-50"
           >
             <option value="auto">自动选择下载源</option>
             {model.manifest.source.huggingface ? <option value="huggingface">Hugging Face</option> : null}
             {model.manifest.source.modelscope ? <option value="modelscope">ModelScope</option> : null}
           </select>
-          <Button size="sm" disabled={active || operationPending} onClick={() => onDownload(provider === "auto" ? undefined : provider)}>
+          <Button
+            size="sm"
+            disabled={active || operationPending || runtimeReady || runtimeLoading || runtimeUnloading}
+            onClick={() => onDownload(provider === "auto" ? undefined : provider)}
+          >
             下载
           </Button>
+          {canLoad ? (
+            <Button size="sm" variant="outline" disabled={operationPending} onClick={onLoad}>
+              加载
+            </Button>
+          ) : null}
+          {canUnload ? (
+            <Button size="sm" variant="outline" disabled={operationPending} onClick={onUnload}>
+              卸载
+            </Button>
+          ) : null}
           <Button
             size="sm"
             variant="outline"
             disabled={active || operationPending}
             onClick={() => {
-              if (window.confirm(`确定删除 ${model.manifest.name} 的声明文件和下载临时文件吗？未知文件会保留。`)) {
+              if (window.confirm(`确定删除 ${model.manifest.name} 吗？已加载模型会先安全卸载。声明文件和下载临时文件会删除，未知文件保留。`)) {
                 onDelete();
               }
             }}
@@ -177,7 +240,7 @@ function ModelRow({ model, activeTask, latestTask, operationPending, onDownload,
         {activeTask ? (
           <div className="mt-4 text-xs text-muted" aria-live="polite">
             <div className="flex flex-wrap justify-between gap-2">
-              <span>{activeTask.kind === "download" ? "下载任务" : "删除任务"} · {taskStatusLabel(activeTask.status)}</span>
+              <span>{taskKindLabel(activeTask.kind)} · {taskStatusLabel(activeTask.status)}</span>
               <code className="font-mono break-all">{activeTask.id}</code>
             </div>
             {activeTask.kind === "download" ? (
@@ -229,11 +292,11 @@ function ModelRow({ model, activeTask, latestTask, operationPending, onDownload,
   );
 }
 
-function ModelFact({ label, value }: { label: string; value: string }) {
+function ModelFact({ label, value, mono = false }: { label: string; value: string; mono?: boolean }) {
   return (
     <div>
       <dt className="text-xs text-muted">{label}</dt>
-      <dd className="mt-1 font-mono text-sm break-words text-ink">{value}</dd>
+      <dd className={`mt-1 text-sm break-words text-ink ${mono ? "font-mono" : ""}`}>{value}</dd>
     </div>
   );
 }
@@ -247,6 +310,27 @@ function statusLabel(status: ModelStatus): string {
     download_failed: "下载失败",
   };
   return labels[status];
+}
+
+function runtimeStatusLabel(status: RuntimeStatus): string {
+  const labels: Record<RuntimeStatus, string> = {
+    stopped: "已停止",
+    loading: "加载中",
+    ready: "已加载",
+    unloading: "卸载中",
+    failed: "运行失败",
+  };
+  return labels[status];
+}
+
+function taskKindLabel(kind: TaskView["kind"]): string {
+  const labels: Record<TaskView["kind"], string> = {
+    download: "下载任务",
+    delete: "删除任务",
+    load: "加载任务",
+    unload: "卸载任务",
+  };
+  return labels[kind];
 }
 
 function taskStatusLabel(status: TaskView["status"]): string {

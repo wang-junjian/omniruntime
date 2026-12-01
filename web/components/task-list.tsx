@@ -5,7 +5,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { formatBytes, formatDate } from "@/lib/format";
 import { upsertTask } from "@/lib/task-cache";
-import { cancelTask, fetchTasks, type TaskStatus } from "@/lib/tasks";
+import { cancelTask, fetchTasks, type TaskKind, type TaskStatus } from "@/lib/tasks";
 
 export function TaskList() {
   const queryClient = useQueryClient();
@@ -50,7 +50,7 @@ export function TaskList() {
       ) : null}
 
       {tasksQuery.data && !tasksQuery.isError && tasksQuery.data.tasks.length === 0 ? (
-        <div className="border-y border-line bg-panel px-5 py-12 text-sm text-muted">尚无下载或删除任务。</div>
+        <div className="border-y border-line bg-panel px-5 py-12 text-sm text-muted">尚无下载、删除、加载或卸载任务。</div>
       ) : null}
 
       {tasksQuery.data && !tasksQuery.isError && tasksQuery.data.tasks.length > 0 ? (
@@ -62,7 +62,7 @@ export function TaskList() {
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div className="min-w-0">
                     <h2 className="text-sm font-semibold text-ink">
-                      {task.kind === "download" ? "下载模型" : "删除模型文件"} · {statusLabel(task.status)}
+                      {taskKindLabel(task.kind)} · {statusLabel(task.status)}
                     </h2>
                     <code className="mt-1 block font-mono text-xs break-all text-muted">{task.id}</code>
                   </div>
@@ -104,6 +104,16 @@ function TaskFact({ label, value, mono = false }: { label: string; value: string
       <dd className={`mt-1 break-words text-ink ${mono ? "font-mono" : ""}`}>{value}</dd>
     </div>
   );
+}
+
+function taskKindLabel(kind: TaskKind): string {
+  const labels: Record<TaskKind, string> = {
+    download: "下载模型",
+    delete: "删除模型文件",
+    load: "加载模型",
+    unload: "卸载模型",
+  };
+  return labels[kind];
 }
 
 function statusLabel(status: TaskStatus): string {

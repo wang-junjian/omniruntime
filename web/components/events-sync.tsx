@@ -32,6 +32,9 @@ export function EventsSync() {
         resync();
       }
     });
+    events.addEventListener("runtime.updated", () => {
+      void queryClient.invalidateQueries({ queryKey: ["models"] });
+    });
     return () => {
       events.close();
       statuses.clear();

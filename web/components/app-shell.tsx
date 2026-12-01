@@ -2,7 +2,7 @@ import Link from "next/link";
 import type { ReactNode } from "react";
 
 interface AppShellProps {
-  section: "models" | "tasks";
+  section: "models" | "tasks" | "playground";
   title: string;
   description: string;
   children: ReactNode;
@@ -21,6 +21,7 @@ export function AppShell({ section, title, description, children }: AppShellProp
         <nav aria-label="主导航" className="flex gap-2 px-3 pb-4 lg:block lg:space-y-1 lg:pt-2">
           <NavLink href="/" active={section === "models"}>我的模型</NavLink>
           <NavLink href="/tasks" active={section === "tasks"}>任务</NavLink>
+          <NavLink href="/playground" active={section === "playground"}>Playground</NavLink>
         </nav>
       </aside>
 

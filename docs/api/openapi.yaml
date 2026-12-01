@@ -5,7 +5,7 @@ info:
   description: |
     OmniRuntime 本机控制面和 OpenAI 兼容数据面契约。
 
-    标记 `x-implementation-status: implemented` 的端点已在阶段 2 注册。
+    标记 `x-implementation-status: implemented` 的端点已在当前阶段注册。
     标记 `planned` 的端点只冻结后续契约，当前返回未找到错误，不得视为可用能力。
     OpenAI 标准字段直接放在请求顶层。模型专属扩展只放在 `runtime_options`。
 servers:
@@ -209,7 +209,7 @@ paths:
       tags: [models]
       operationId: loadModel
       summary: 创建模型加载任务
-      x-implementation-status: planned
+      x-implementation-status: implemented
       requestBody:
         content:
           application/json:
@@ -241,7 +241,7 @@ paths:
       operationId: unloadModel
       summary: 创建模型卸载任务
       description: 释放运行时资源，不删除模型文件。
-      x-implementation-status: planned
+      x-implementation-status: implemented
       responses:
         "202":
           description: 已创建卸载任务
@@ -349,8 +349,8 @@ paths:
       operationId: streamEvents
       summary: 订阅任务和系统事件
       description: |
-        每条事件包含 `event` 和 JSON 文本 `data`。事件类型为 `task.updated` 和 `system.notice`。
-        `task.updated` 携带完整 TaskView。连接建立立即发送要求 REST 同步的 system.notice，并定期发送 heartbeat 注释。
+        每条事件包含 `event` 和 JSON 文本 `data`。事件类型为 `task.updated`、`runtime.updated` 和 `system.notice`。
+        `task.updated` 携带完整 TaskView。`runtime.updated` 携带模型 ID 和 RuntimeView。连接建立立即发送要求 REST 同步的 system.notice，并定期发送 heartbeat 注释。
         不支持 Last-Event-ID 或事件回放。慢订阅者会被断开；客户端在 onopen、onerror 和 system.notice 后通过 REST 重新同步。
       x-implementation-status: implemented
       responses:
@@ -369,15 +369,20 @@ paths:
       operationId: createTranscription
       summary: 创建语音识别
       description: |
-        后续 OpenAI 兼容 ASR 契约。`file`、`model`、`language`、`prompt`、`response_format`、
-        `temperature` 和 `timestamp_granularities` 是标准字段。VAD、分离、语言提示和扩展流式选项只放在 `runtime_options`。
-      x-implementation-status: planned
+        OpenAI 兼容 ASR。首版只支持 16 kHz 单声道 16-bit PCM WAV。
+        `response_format` 支持 `json`、`text`、`verbose_json`。
+        `verbose_json` 额外返回 `runtime_metrics` 对象，包含 request_id、model_instance_id、input_audio_ms、queue_ms、inference_ms、total_ms 和 implementation。
+        `language` 必须与加载时的 `language_hint` 一致。auto 实例只接受空值或 auto。
+        推理时的 `runtime_options` 只接受缺省、null 或空对象。
+        prompt、temperature、timestamps、srt、vtt、VAD、diarization、stream 和未知 multipart 字段会返回错误。
+      x-implementation-status: implemented
       requestBody:
         required: true
         content:
           multipart/form-data:
             schema:
               type: object
+              additionalProperties: false
               required: [file, model]
               properties:
                 file:
@@ -388,21 +393,11 @@ paths:
                   example: sensevoice-small-onnx
                 language:
                   type: string
-                prompt:
-                  type: string
+                  description: 空值或 auto 实例的 auto；固定语言实例只接受相同语言。
                 response_format:
                   type: string
-                  enum: [json, text, srt, verbose_json, vtt]
+                  enum: [json, text, verbose_json]
                   default: json
-                temperature:
-                  type: number
-                  minimum: 0
-                  maximum: 2
-                timestamp_granularities:
-                  type: array
-                  items:
-                    type: string
-                    enum: [word, segment]
                 runtime_options:
                   $ref: "#/components/schemas/RuntimeOptionsMultipart"
       responses:
@@ -423,6 +418,14 @@ paths:
           $ref: "#/components/responses/Conflict"
         "422":
           $ref: "#/components/responses/InvalidRequest"
+        "429":
+          $ref: "#/components/responses/QueueFull"
+        "504":
+          description: 推理排队或执行超时
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "503":
           $ref: "#/components/responses/Unavailable"
   /v1/audio/speech:
@@ -777,7 +780,7 @@ components:
     ModelView:
       type: object
       additionalProperties: false
-      required: [manifest, status, files]
+      required: [manifest, status, files, runtime]
       properties:
         manifest:
           $ref: "#/components/schemas/Manifest"
@@ -787,6 +790,27 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/FileView"
+        runtime:
+          $ref: "#/components/schemas/RuntimeView"
+    RuntimeView:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [stopped, loading, ready, unloading, failed]
+        model_instance_id:
+          type: string
+          format: uuid
+        worker_version:
+          type: string
+        load_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        error:
+          $ref: "#/components/schemas/Error"
     ModelList:
       type: object
       additionalProperties: false
@@ -841,7 +865,7 @@ components:
           format: uuid
         kind:
           type: string
-          enum: [download, delete]
+          enum: [download, delete, load, unload]
         status:
           $ref: "#/components/schemas/TaskStatus"
         model_id:
@@ -869,8 +893,8 @@ components:
     RuntimeOptionsMultipart:
       type: string
       description: |
-        multipart 字段值是一个 JSON 对象。例如 `{"language_hint":"zh","vad":{"enabled":true},"stream":true}`。
-        服务按目标模型的 runtime_options_schema 校验。
+        multipart 字段值只接受 JSON null 或空对象 `{}`。缺省字段等价于 null。
+        任何选项键都返回 `capability_unsupported`。模型扩展参数在 load 时设置。
       contentMediaType: application/json
     TranscriptionSegment:
       type: object
@@ -883,6 +907,39 @@ components:
           type: number
         text:
           type: string
+    RuntimeMetrics:
+      type: object
+      additionalProperties: false
+      required: [request_id, model_instance_id, input_audio_ms, queue_ms, inference_ms, total_ms, implementation]
+      properties:
+        request_id:
+          type: string
+          format: uuid
+        model_instance_id:
+          type: string
+          format: uuid
+        input_audio_ms:
+          type: integer
+          format: int64
+          minimum: 1
+        queue_ms:
+          type: integer
+          format: int64
+          minimum: 0
+          description: 主服务等待执行槽的实测耗时。
+        inference_ms:
+          type: integer
+          format: int64
+          minimum: 0
+          description: worker 实际推理耗时。
+        total_ms:
+          type: integer
+          format: int64
+          minimum: 0
+          description: 主服务收到 multipart 请求后的端到端耗时。
+        implementation:
+          type: string
+          enum: [sherpa-onnx, fixture-only]
     TranscriptionResponse:
       type: object
       required: [text]
@@ -893,6 +950,8 @@ components:
           type: string
         duration:
           type: number
+        runtime_metrics:
+          $ref: "#/components/schemas/RuntimeMetrics"
         segments:
           type: array
           items:

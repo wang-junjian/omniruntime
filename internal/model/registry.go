@@ -13,6 +13,7 @@ import (
 	"sort"
 
 	"github.com/wang-junjian/omniruntime/internal/manifest"
+	"github.com/wang-junjian/omniruntime/internal/runtime"
 )
 
 // Status is the complete set of model states exposed by the control service.
@@ -39,6 +40,7 @@ type ModelView struct {
 	Manifest manifest.Manifest `json:"manifest"`
 	Status   Status            `json:"status"`
 	Files    []FileView        `json:"files"`
+	Runtime  runtime.View      `json:"runtime"`
 }
 
 // Registry has a fixed manifest set. File state is read on every query.

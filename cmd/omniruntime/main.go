@@ -13,11 +13,13 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/wang-junjian/omniruntime/internal/artifact"
 	"github.com/wang-junjian/omniruntime/internal/control"
 	"github.com/wang-junjian/omniruntime/internal/download"
 	"github.com/wang-junjian/omniruntime/internal/httpapi"
 	"github.com/wang-junjian/omniruntime/internal/manifest"
 	"github.com/wang-junjian/omniruntime/internal/model"
+	"github.com/wang-junjian/omniruntime/internal/runtime"
 	"github.com/wang-junjian/omniruntime/internal/task"
 )
 
@@ -33,8 +35,14 @@ func run() error {
 	manifestDir := flag.String("manifest-dir", "models/manifests", "directory containing model manifests")
 	modelDir := flag.String("model-dir", "data/models", "directory containing downloaded models")
 	taskDir := flag.String("task-dir", "data/tasks", "directory containing durable task records")
+	artifactDir := flag.String("artifact-dir", "data/artifacts", "directory containing input audio artifacts")
+	runtimeDir := flag.String("runtime-dir", "data/runtime", "directory containing worker diagnostics")
+	workerBinary := flag.String("worker-binary", "", "path to the real ONNX worker executable")
+	fixtureBinary := flag.String("fixture-worker-binary", "", "path to the fixture worker executable")
 	downloadWorkers := flag.Int("download-workers", 1, "number of concurrent task workers")
 	queueCapacity := flag.Int("task-queue-capacity", 8, "maximum queued tasks")
+	maxConcurrency := flag.Int("max-concurrency", 1, "maximum concurrent inference per instance")
+	inferenceQueue := flag.Int("queue-capacity", 8, "maximum queued inference requests per instance")
 	huggingFaceBase := flag.String("huggingface-base-url", "https://huggingface.co", "Hugging Face base URL")
 	modelScopeBase := flag.String("modelscope-base-url", "https://modelscope.cn", "ModelScope base URL")
 	flag.Parse()
@@ -49,13 +57,32 @@ func run() error {
 		return fmt.Errorf("initialize task manager: %w", err)
 	}
 	defer tasks.Close()
+
+	artifacts, err := artifact.NewStore(*artifactDir)
+	if err != nil {
+		return fmt.Errorf("initialize artifact store: %w", err)
+	}
+
+	runtimeManager, err := runtime.NewManager(runtime.Config{
+		WorkerBinary:   *workerBinary,
+		FixtureBinary:  *fixtureBinary,
+		ModelDir:       *modelDir,
+		ArtifactDir:    *artifactDir,
+		RuntimeDir:     *runtimeDir,
+		MaxConcurrency: *maxConcurrency,
+		QueueCapacity:  *inferenceQueue,
+	}, artifacts)
+	if err != nil {
+		return fmt.Errorf("initialize runtime manager: %w", err)
+	}
+
 	downloader, err := download.New(registry, download.Config{
 		ModelDir: *modelDir, HuggingFaceBase: *huggingFaceBase, ModelScopeBase: *modelScopeBase,
 	})
 	if err != nil {
 		return fmt.Errorf("initialize downloader: %w", err)
 	}
-	service := control.New(registry, tasks, downloader, *modelDir)
+	service := control.New(registry, tasks, runtimeManager, artifacts, downloader, *modelDir)
 	listener, err := net.Listen("tcp", *listen)
 	if err != nil {
 		return fmt.Errorf("listen on %s: %w", *listen, err)
@@ -68,7 +95,7 @@ func run() error {
 		return fmt.Errorf("start task manager: %w", err)
 	}
 	server := &http.Server{
-		Handler:           httpapi.New(service, tasks),
+		Handler:           httpapi.New(service, tasks, runtimeManager, artifacts),
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
@@ -91,11 +118,20 @@ func run() error {
 
 	shutdownContext, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if err := server.Shutdown(shutdownContext); err != nil {
-		return fmt.Errorf("graceful shutdown: %w", err)
+	shutdownErr := server.Shutdown(shutdownContext)
+	if shutdownErr != nil {
+		_ = server.Close()
 	}
-	if err := <-serveErrors; err != nil && !errors.Is(err, http.ErrServerClosed) {
-		return fmt.Errorf("serve HTTP: %w", err)
+	runtimeErr := runtimeManager.Close(context.Background())
+	serveErr := <-serveErrors
+	if shutdownErr != nil {
+		return fmt.Errorf("graceful shutdown: %w", shutdownErr)
+	}
+	if runtimeErr != nil {
+		return fmt.Errorf("runtime close: %w", runtimeErr)
+	}
+	if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+		return fmt.Errorf("serve HTTP: %w", serveErr)
 	}
 	return nil
 }
