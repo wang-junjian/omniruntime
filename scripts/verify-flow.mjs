@@ -1,0 +1,370 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { createWriteStream } from "node:fs";
+import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import path from "node:path";
+
+function parseArgs(args) {
+  const parsed = {};
+  for (let index = 0; index < args.length; index += 2) {
+    const name = args[index];
+    const value = args[index + 1];
+    assert.ok(name?.startsWith("--") && value !== undefined, "参数必须写成 --name value");
+    parsed[name.slice(2)] = value;
+  }
+  return parsed;
+}
+
+const options = parseArgs(process.argv.slice(2));
+for (const name of ["go-bin", "manifest-dir", "model-dir", "task-dir", "go-log", "web-log", "go-port", "web-port", "upstream-url", "web-server"]) {
+  if (!options[name]) {
+    throw new Error(`缺少 --${name}`);
+  }
+}
+const goURL = `http://127.0.0.1:${options["go-port"]}`;
+const webURL = `http://127.0.0.1:${options["web-port"]}`;
+const upstreamURL = options["upstream-url"];
+const taskTimeout = Number(process.env.OMNIRUNTIME_VERIFY_TASK_TIMEOUT_MS ?? 30_000);
+const delay = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
+let goProcess;
+let webProcess;
+
+async function startGo() {
+  const log = createWriteStream(options["go-log"], { flags: "a" });
+  goProcess = spawn(
+    options["go-bin"],
+    [
+      "-listen", `127.0.0.1:${options["go-port"]}`,
+      "-manifest-dir", options["manifest-dir"],
+      "-model-dir", options["model-dir"],
+      "-task-dir", options["task-dir"],
+      "-huggingface-base-url", upstreamURL,
+      "-modelscope-base-url", upstreamURL,
+    ],
+    { stdio: ["ignore", "pipe", "pipe"] },
+  );
+  goProcess.stdout.pipe(log);
+  goProcess.stderr.pipe(log);
+  goProcess.on("exit", () => log.end());
+  await waitForServer(`${goURL}/readyz`);
+}
+
+async function stopGo(signal = "SIGTERM") {
+  if (!goProcess) return;
+  const child = goProcess;
+  goProcess = undefined;
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  const exited = once(child, "exit");
+  child.kill(signal);
+  await Promise.race([
+    exited,
+    delay(5000).then(() => {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    }),
+  ]);
+  if (child.exitCode === null && child.signalCode === null) {
+    await once(child, "exit");
+  }
+}
+
+async function startWeb() {
+  const log = createWriteStream(options["web-log"], { flags: "a" });
+  webProcess = spawn(process.execPath, [options["web-server"]], {
+    env: {
+      ...process.env,
+      HOSTNAME: "127.0.0.1",
+      PORT: options["web-port"],
+      OMNIRUNTIME_API_URL: goURL,
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  webProcess.stdout.pipe(log);
+  webProcess.stderr.pipe(log);
+  webProcess.on("exit", () => log.end());
+  await waitForServer(`${webURL}/`);
+}
+
+async function stopWeb() {
+  if (!webProcess) return;
+  const child = webProcess;
+  webProcess = undefined;
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  const exited = once(child, "exit");
+  child.kill("SIGTERM");
+  await Promise.race([
+    exited,
+    delay(5000).then(() => {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    }),
+  ]);
+  if (child.exitCode === null && child.signalCode === null) {
+    await once(child, "exit");
+  }
+}
+
+async function waitForServer(url) {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    try {
+      const response = await fetch(url, { signal: AbortSignal.timeout(500) });
+      if (response.ok) {
+        await response.body?.cancel();
+        return;
+      }
+    } catch {
+    }
+    await delay(100);
+  }
+  throw new Error(`服务未在 10 秒内就绪: ${url}`);
+}
+
+async function jsonRequest(baseURL, route, { method = "GET", body, expected = 200 } = {}) {
+  const response = await fetch(`${baseURL}${route}`, {
+    method,
+    body: body === undefined ? undefined : JSON.stringify(body),
+    headers: body === undefined ? undefined : { "Content-Type": "application/json" },
+    signal: AbortSignal.timeout(5000),
+  });
+  const payload = await response.json().catch(() => null);
+  if (expected !== undefined) {
+    assert.equal(response.status, expected, `${method} ${route}: ${JSON.stringify(payload)}`);
+  }
+  return { response, payload };
+}
+
+async function createDownload(baseURL = goURL, provider) {
+  const body = { model_id: "tiny-fixture-onnx" };
+  if (provider) body.provider = provider;
+  return (await jsonRequest(baseURL, "/api/models/download", { method: "POST", body, expected: 202 })).payload;
+}
+
+async function createDelete(baseURL = goURL) {
+  return (await jsonRequest(baseURL, "/api/models/tiny-fixture-onnx", { method: "DELETE", expected: 202 })).payload;
+}
+
+async function waitTask(id, expected = "succeeded", baseURL = goURL) {
+  const deadline = Date.now() + taskTimeout;
+  let task;
+  while (Date.now() < deadline) {
+    task = (await jsonRequest(baseURL, `/api/tasks/${id}`)).payload;
+    if (task.status === expected) return task;
+    if (["failed", "cancelled", "succeeded"].includes(task.status) && task.status !== expected) {
+      throw new Error(`任务 ${id} 状态为 ${task.status}: ${JSON.stringify(task.error)}`);
+    }
+    await delay(20);
+  }
+  throw new Error(`等待任务 ${id} 的 ${expected} 超时；最后状态 ${JSON.stringify(task)}`);
+}
+
+async function waitTaskBytes(id) {
+  const deadline = Date.now() + taskTimeout;
+  let task;
+  while (Date.now() < deadline) {
+    task = (await jsonRequest(goURL, `/api/tasks/${id}`)).payload;
+    if (task.status === "running" && task.bytes_done > 0) return task;
+    if (["failed", "cancelled", "succeeded"].includes(task.status)) break;
+    await delay(20);
+  }
+  throw new Error(`任务未进入可取消的运行状态: ${JSON.stringify(task)}`);
+}
+
+async function getModel(baseURL = goURL) {
+  return (await jsonRequest(baseURL, "/api/models/tiny-fixture-onnx")).payload;
+}
+
+function assertDownloaded(view) {
+  assert.equal(view.status, "downloaded");
+  assert.equal(view.files.length, 2);
+  for (const file of view.files) {
+    assert.equal(file.present, true);
+    assert.equal(file.verified, true);
+    assert.ok(file.size_bytes > 0);
+  }
+}
+
+async function controlUpstream(settings) {
+  await jsonRequest(upstreamURL, "/_fixture/control", { method: "POST", body: settings });
+}
+
+async function upstreamState() {
+  return (await jsonRequest(upstreamURL, "/_fixture/state")).payload;
+}
+
+class SSEClient {
+  constructor(baseURL) {
+    this.baseURL = baseURL;
+    this.buffer = "";
+  }
+
+  async open() {
+    this.response = await fetch(`${this.baseURL}/api/events`);
+    assert.equal(this.response.status, 200);
+    assert.match(this.response.headers.get("content-type") ?? "", /^text\/event-stream/);
+    this.reader = this.response.body.getReader();
+    this.decoder = new TextDecoder();
+    const notice = await this.next();
+    assert.equal(notice.event, "system.notice");
+    assert.equal(JSON.parse(notice.data).resync, true);
+    return this;
+  }
+
+  async next() {
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      const boundary = this.buffer.search(/\r?\n\r?\n/);
+      if (boundary >= 0) {
+        const separator = this.buffer.slice(boundary).match(/^\r?\n\r?\n/)[0];
+        const raw = this.buffer.slice(0, boundary);
+        this.buffer = this.buffer.slice(boundary + separator.length);
+        if (raw.startsWith(":")) continue;
+        const event = { event: "message", data: "" };
+        for (const line of raw.split(/\r?\n/)) {
+          if (line.startsWith("event: ")) event.event = line.slice(7);
+          if (line.startsWith("data: ")) event.data += line.slice(6);
+        }
+        return event;
+      }
+      const remaining = Math.max(1, deadline - Date.now());
+      const result = await Promise.race([
+        this.reader.read(),
+        delay(remaining).then(() => ({ timeout: true })),
+      ]);
+      if (result.timeout) throw new Error("等待 SSE 事件超时");
+      if (result.done) throw new Error("SSE 在预期事件前关闭");
+      this.buffer += this.decoder.decode(result.value, { stream: true });
+    }
+    throw new Error("等待 SSE 事件超时");
+  }
+
+  async untilTerminal(taskID) {
+    for (let count = 0; count < 200; count += 1) {
+      const event = await this.next();
+      if (event.event !== "task.updated") continue;
+      const task = JSON.parse(event.data);
+      assert.equal(task.model_id, "tiny-fixture-onnx");
+      if (task.id === taskID && ["succeeded", "failed", "cancelled"].includes(task.status)) return task;
+    }
+    throw new Error(`未收到任务 ${taskID} 的终态 SSE`);
+  }
+
+  async close() {
+    await this.reader?.cancel();
+  }
+}
+
+async function exists(filename) {
+  try {
+    await stat(filename);
+    return true;
+  } catch (error) {
+    if (error.code === "ENOENT") return false;
+    throw error;
+  }
+}
+
+async function main() {
+  await waitForServer(`${upstreamURL}/_fixture/state`);
+  await startGo();
+  const initialModels = (await jsonRequest(goURL, "/api/models")).payload.models;
+  assert.deepEqual(initialModels.map((model) => model.manifest.id).sort(), ["sensevoice-small-onnx", "tiny-fixture-onnx"]);
+  const senseVoice = initialModels.find((model) => model.manifest.id === "sensevoice-small-onnx");
+  assert.equal(senseVoice.status, "not_downloaded");
+  assert.equal(senseVoice.manifest.source.revision, "2365baeacb507f821a0c8120fcee3d484dba7a07");
+  assert.equal((await getModel()).status, "not_downloaded");
+
+  const events = await new SSEClient(goURL).open();
+  const first = await createDownload();
+  const firstTerminal = await events.untilTerminal(first.id);
+  assert.equal(firstTerminal.status, "succeeded");
+  assert.equal(firstTerminal.bytes_done, firstTerminal.bytes_total);
+  await waitTask(first.id);
+  assertDownloaded(await getModel());
+  await events.close();
+  const fixtureState = await upstreamState();
+  assert.equal(fixtureState.disconnects, 1);
+  assert.ok(fixtureState.rangeRequests >= 1, "异常 EOF 后必须使用 Range 续传");
+  console.log("通过: 真实 HTTP 下载、异常断流重试、Range 续传、校验发布和 Go SSE。");
+
+  let task = await createDelete();
+  await waitTask(task.id);
+  assert.equal((await getModel()).status, "not_downloaded");
+
+  await controlUpstream({ chunkDelayMs: 30, disconnectNext: false });
+  task = await createDownload(goURL, "modelscope");
+  await waitTaskBytes(task.id);
+  const cancelResponse = await jsonRequest(goURL, `/api/tasks/${task.id}/cancel`, { method: "POST" });
+  assert.ok(["running", "cancelled"].includes(cancelResponse.payload.status));
+  await waitTask(task.id, "cancelled");
+  const repeatedCancel = await jsonRequest(goURL, `/api/tasks/${task.id}/cancel`, { method: "POST" });
+  assert.equal(repeatedCancel.payload.status, "cancelled");
+  const partialPath = path.join(options["model-dir"], ".partial", "tiny-fixture-onnx", "alpha.bin");
+  assert.ok(await exists(partialPath), "取消后必须保留可续传 partial");
+  assert.equal((await getModel()).status, "not_downloaded");
+  await controlUpstream({ chunkDelayMs: 0 });
+  task = await createDownload(goURL, "modelscope");
+  await waitTask(task.id);
+  assertDownloaded(await getModel());
+  assert.ok((await upstreamState()).byPath["/models/fixture/tiny-model/resolve/0123456789abcdef0123456789abcdef01234567/alpha.bin"] >= 1);
+  console.log("通过: ModelScope 地址、运行取消、幂等重复取消、partial 保留和后续续传。");
+
+  task = await createDelete();
+  await waitTask(task.id);
+  await controlUpstream({ chunkDelayMs: 50 });
+  task = await createDownload();
+  await waitTaskBytes(task.id);
+  const interruptedID = task.id;
+  await stopGo("SIGKILL");
+  await startGo();
+  const recovered = (await jsonRequest(goURL, `/api/tasks/${interruptedID}`)).payload;
+  assert.equal(recovered.status, "failed");
+  assert.equal(recovered.error.code, "service_restarted");
+  assert.equal((await getModel()).status, "download_failed");
+  await controlUpstream({ chunkDelayMs: 0 });
+  task = await createDownload();
+  await waitTask(task.id);
+  assertDownloaded(await getModel());
+  await stopGo();
+  await startGo();
+  assertDownloaded(await getModel());
+  assert.equal((await jsonRequest(goURL, `/api/tasks/${task.id}`)).payload.status, "succeeded");
+  console.log("通过: 中断任务重启失败标记、活动索引清空、真实文件恢复和持久化任务查询。");
+
+  const missing = await jsonRequest(goURL, "/api/models/missing", { expected: 404 });
+  assert.equal(missing.payload.error.code, "model_not_found");
+  const method = await jsonRequest(goURL, "/api/models/tiny-fixture-onnx", { method: "PUT", expected: 405 });
+  assert.equal(method.response.headers.get("allow"), "GET, DELETE");
+  assert.equal((await jsonRequest(goURL, "/api/tasks", { method: "POST", expected: 405 })).payload.error.code, "method_not_allowed");
+  assert.equal((await jsonRequest(goURL, "/api/models/tiny-fixture-onnx/load", { method: "POST", expected: 404 })).payload.error.code, "route_not_found");
+
+  await startWeb();
+  for (const [route, text] of [["/", "我的模型"], ["/tasks", "任务"]]) {
+    const response = await fetch(`${webURL}${route}`);
+    assert.equal(response.status, 200);
+    assert.match(await response.text(), new RegExp(text));
+  }
+  assert.equal((await getModel(webURL)).status, "downloaded");
+  const webEvents = await new SSEClient(webURL).open();
+  task = await createDownload(webURL);
+  assert.equal((await webEvents.untilTerminal(task.id)).status, "succeeded");
+  await webEvents.close();
+  const unknownPath = path.join(options["model-dir"], "tiny-fixture-onnx", "unknown.bin");
+  await mkdir(path.dirname(unknownPath), { recursive: true });
+  await writeFile(unknownPath, "preserve unknown content");
+  task = await createDelete(webURL);
+  await waitTask(task.id, "succeeded", webURL);
+  assert.equal(await readFile(unknownPath, "utf8"), "preserve unknown content");
+  assert.equal(await exists(path.join(options["model-dir"], ".partial", "tiny-fixture-onnx")), false);
+  for (const declared of ["alpha.bin", "nested/beta.txt"]) {
+    assert.equal(await exists(path.join(options["model-dir"], "tiny-fixture-onnx", declared)), false);
+  }
+  assert.equal((await getModel(webURL)).status, "not_downloaded");
+  console.log("通过: 404/405、standalone 模型页/任务页、同源 REST、SSE 和保留未知文件的删除。");
+}
+
+try {
+  await main();
+  console.log("阶段 2 真实本地集成验收全部通过。");
+} finally {
+  await stopWeb();
+  await stopGo("SIGKILL");
+}

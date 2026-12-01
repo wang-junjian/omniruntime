@@ -1,0 +1,444 @@
+package httpapi_test
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/wang-junjian/omniruntime/internal/control"
+	"github.com/wang-junjian/omniruntime/internal/download"
+	"github.com/wang-junjian/omniruntime/internal/httpapi"
+	"github.com/wang-junjian/omniruntime/internal/manifest"
+	"github.com/wang-junjian/omniruntime/internal/model"
+	"github.com/wang-junjian/omniruntime/internal/task"
+)
+
+var (
+	modelContent  = []byte{1, 2, 3}
+	tokensContent = []byte{4, 5}
+)
+
+func TestModelListAndDetail(t *testing.T) {
+	fixture := newAPIFixture(t, []manifest.Manifest{fixtureManifest("z-model"), fixtureManifest("a-model")}, "http://127.0.0.1", false, 8)
+	response := request(t, http.MethodGet, fixture.server.URL+"/api/models", nil)
+	assertJSONResponse(t, response, http.StatusOK)
+	var list struct {
+		Models []model.ModelView `json:"models"`
+	}
+	decodeResponse(t, response, &list)
+	if len(list.Models) != 2 || list.Models[0].Manifest.ID != "a-model" || list.Models[1].Manifest.ID != "z-model" {
+		t.Errorf("model order = %+v", list.Models)
+	}
+	if list.Models[0].Status != model.StatusNotDownloaded || len(list.Models[0].Files) != 2 {
+		t.Errorf("first model = %+v", list.Models[0])
+	}
+	response = request(t, http.MethodGet, fixture.server.URL+"/api/models/a-model", nil)
+	assertJSONResponse(t, response, http.StatusOK)
+	var detail model.ModelView
+	decodeResponse(t, response, &detail)
+	if detail.Manifest.ID != "a-model" {
+		t.Errorf("detail ID = %q", detail.Manifest.ID)
+	}
+}
+
+func TestModelDetailReportsVerifiedAndFailedFiles(t *testing.T) {
+	tests := []struct {
+		name         string
+		modelContent []byte
+		status       model.Status
+		verified     bool
+	}{
+		{name: "correct content", modelContent: modelContent, status: model.StatusDownloaded, verified: true},
+		{name: "same size wrong content", modelContent: []byte{9, 9, 9}, status: model.StatusNotDownloaded, verified: false},
+		{name: "wrong size", modelContent: []byte{1, 2}, status: model.StatusNotDownloaded, verified: false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			modelDir := t.TempDir()
+			registry := model.NewRegistry([]manifest.Manifest{fixtureManifest("a-model")}, modelDir)
+			if err := os.MkdirAll(filepath.Join(modelDir, "a-model"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			for name, content := range map[string][]byte{"model.onnx": test.modelContent, "tokens.txt": tokensContent} {
+				if err := os.WriteFile(filepath.Join(modelDir, "a-model", name), content, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			fixture := newAPIFixtureWithRegistry(t, registry, modelDir, "http://127.0.0.1", false, 8)
+			response := request(t, http.MethodGet, fixture.server.URL+"/api/models/a-model", nil)
+			assertJSONResponse(t, response, http.StatusOK)
+			var detail model.ModelView
+			decodeResponse(t, response, &detail)
+			if detail.Status != test.status {
+				t.Errorf("status = %q, want %q", detail.Status, test.status)
+			}
+			if !detail.Files[0].Present || detail.Files[0].Verified != test.verified {
+				t.Errorf("model file = %+v", detail.Files[0])
+			}
+		})
+	}
+}
+
+func TestDownloadDeleteAndTaskHTTPFlow(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/org/repo/resolve/fixture-revision/model.onnx" {
+			_, _ = w.Write(modelContent)
+			return
+		}
+		if r.URL.Path == "/org/repo/resolve/fixture-revision/tokens.txt" {
+			_, _ = w.Write(tokensContent)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer upstream.Close()
+	fixture := newAPIFixture(t, []manifest.Manifest{fixtureManifest("a-model")}, upstream.URL, true, 8)
+
+	created := operationRequest(t, fixture.server.URL+"/api/models/download", http.MethodPost, map[string]string{"model_id": "a-model"}, http.StatusAccepted)
+	if created.Kind != task.KindDownload || created.Status != task.StatusQueued && created.Status != task.StatusRunning || created.BytesTotal != 5 {
+		t.Errorf("created download = %+v", created)
+	}
+	waitForTaskHTTP(t, fixture.server.URL, created.ID, task.StatusSucceeded)
+	modelResponse := request(t, http.MethodGet, fixture.server.URL+"/api/models/a-model", nil)
+	var downloaded model.ModelView
+	decodeResponse(t, modelResponse, &downloaded)
+	if downloaded.Status != model.StatusDownloaded {
+		t.Errorf("model after download = %+v", downloaded)
+	}
+
+	response := request(t, http.MethodGet, fixture.server.URL+"/api/tasks?model_id=a-model&status=succeeded", nil)
+	assertJSONResponse(t, response, http.StatusOK)
+	var list struct {
+		Tasks []task.View `json:"tasks"`
+	}
+	decodeResponse(t, response, &list)
+	if len(list.Tasks) != 1 || list.Tasks[0].ID != created.ID || list.Tasks[0].BytesDone != 5 || list.Tasks[0].Progress != 1 {
+		t.Errorf("task list = %+v", list.Tasks)
+	}
+	cancelled := operationRequest(t, fixture.server.URL+"/api/tasks/"+created.ID+"/cancel", http.MethodPost, nil, http.StatusOK)
+	if cancelled.Status != task.StatusSucceeded {
+		t.Errorf("terminal cancellation = %+v, want idempotent succeeded task", cancelled)
+	}
+
+	deleted := operationRequest(t, fixture.server.URL+"/api/models/a-model", http.MethodDelete, nil, http.StatusAccepted)
+	if deleted.Kind != task.KindDelete {
+		t.Errorf("delete task = %+v", deleted)
+	}
+	waitForTaskHTTP(t, fixture.server.URL, deleted.ID, task.StatusSucceeded)
+	modelResponse = request(t, http.MethodGet, fixture.server.URL+"/api/models/a-model", nil)
+	decodeResponse(t, modelResponse, &downloaded)
+	if downloaded.Status != model.StatusNotDownloaded {
+		t.Errorf("model after delete = %+v", downloaded)
+	}
+}
+
+func TestQueueConflictCancellationAndValidationHTTP(t *testing.T) {
+	fixture := newAPIFixture(t, []manifest.Manifest{fixtureManifest("a-model"), fixtureManifest("b-model")}, "http://127.0.0.1", false, 1)
+	first := operationRequest(t, fixture.server.URL+"/api/models/download", http.MethodPost, map[string]string{"model_id": "a-model"}, http.StatusAccepted)
+	response := request(t, http.MethodPost, fixture.server.URL+"/api/models/download", strings.NewReader(`{"model_id":"b-model"}`))
+	assertAPIError(t, response, http.StatusTooManyRequests, "queue_full", "b-model")
+	response = request(t, http.MethodPost, fixture.server.URL+"/api/models/download", strings.NewReader(`{"model_id":"a-model"}`))
+	assertAPIError(t, response, http.StatusConflict, "task_conflict", "a-model")
+	cancelled := operationRequest(t, fixture.server.URL+"/api/tasks/"+first.ID+"/cancel", http.MethodPost, nil, http.StatusOK)
+	if cancelled.Status != task.StatusCancelled {
+		t.Errorf("queued cancellation = %+v", cancelled)
+	}
+
+	for _, test := range []struct {
+		name   string
+		body   string
+		status int
+		code   string
+	}{
+		{name: "unknown field", body: `{"model_id":"a-model","extra":true}`, status: 400, code: "invalid_request"},
+		{name: "trailing JSON", body: `{"model_id":"a-model"} {}`, status: 400, code: "invalid_request"},
+		{name: "missing model", body: `{"model_id":""}`, status: 400, code: "invalid_request"},
+		{name: "invalid provider", body: `{"model_id":"a-model","provider":"other"}`, status: 400, code: "invalid_request"},
+		{name: "unknown model", body: `{"model_id":"missing"}`, status: 404, code: "model_not_found"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			response := request(t, http.MethodPost, fixture.server.URL+"/api/models/download", strings.NewReader(test.body))
+			assertAPIError(t, response, test.status, test.code, "")
+		})
+	}
+	response = request(t, http.MethodGet, fixture.server.URL+"/api/tasks?status=invalid", nil)
+	assertAPIError(t, response, http.StatusBadRequest, "invalid_request", "")
+	response = request(t, http.MethodGet, fixture.server.URL+"/api/tasks/missing", nil)
+	assertAPIError(t, response, http.StatusNotFound, "task_not_found", "")
+}
+
+func TestSSEStartsWithResyncNoticeAndSendsFullTask(t *testing.T) {
+	fixture := newAPIFixture(t, []manifest.Manifest{fixtureManifest("a-model")}, "http://127.0.0.1", false, 8)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fixture.server.URL+"/api/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK || !strings.HasPrefix(response.Header.Get("Content-Type"), "text/event-stream") {
+		t.Fatalf("SSE response = %s, %s", response.Status, response.Header.Get("Content-Type"))
+	}
+	reader := bufio.NewReader(response.Body)
+	notice := readSSE(t, reader)
+	if notice.name != "system.notice" || !strings.Contains(notice.data, `"resync":true`) {
+		t.Errorf("notice = %+v", notice)
+	}
+	created := operationRequest(t, fixture.server.URL+"/api/models/download", http.MethodPost, map[string]string{"model_id": "a-model"}, http.StatusAccepted)
+	updated := readSSE(t, reader)
+	if updated.name != "task.updated" {
+		t.Fatalf("event = %+v", updated)
+	}
+	var view task.View
+	if err := json.Unmarshal([]byte(updated.data), &view); err != nil {
+		t.Fatal(err)
+	}
+	if view.ID != created.ID || view.ModelID != "a-model" || view.Kind != task.KindDownload || view.BytesTotal != 5 || view.CreatedAt == "" {
+		t.Errorf("task.updated data = %+v", view)
+	}
+}
+
+func TestHTTPErrorsAndMethods(t *testing.T) {
+	fixture := newAPIFixture(t, []manifest.Manifest{fixtureManifest("a-model")}, "http://127.0.0.1", false, 8)
+	tests := []struct {
+		name    string
+		method  string
+		path    string
+		status  int
+		code    string
+		modelID string
+		allow   string
+	}{
+		{name: "model not found", method: http.MethodGet, path: "/api/models/missing", status: 404, code: "model_not_found", modelID: "missing"},
+		{name: "list method", method: http.MethodPost, path: "/api/models", status: 405, code: "method_not_allowed", allow: http.MethodGet},
+		{name: "detail methods", method: http.MethodPut, path: "/api/models/a-model", status: 405, code: "method_not_allowed", allow: "GET, DELETE"},
+		{name: "download method", method: http.MethodGet, path: "/api/models/download", status: 405, code: "method_not_allowed", allow: http.MethodPost},
+		{name: "task list method", method: http.MethodPost, path: "/api/tasks", status: 405, code: "method_not_allowed", allow: http.MethodGet},
+		{name: "cancel method", method: http.MethodGet, path: "/api/tasks/some-id/cancel", status: 405, code: "method_not_allowed", allow: http.MethodPost},
+		{name: "events method", method: http.MethodPost, path: "/api/events", status: 405, code: "method_not_allowed", allow: http.MethodGet},
+		{name: "unimplemented search is not successful", method: http.MethodGet, path: "/api/models/search", status: 404, code: "model_not_found", modelID: "search"},
+		{name: "planned load is not registered", method: http.MethodPost, path: "/api/models/a-model/load", status: 404, code: "route_not_found"},
+		{name: "future inference route", method: http.MethodPost, path: "/v1/chat/completions", status: 404, code: "route_not_found"},
+		{name: "planned audio stream is not registered", method: http.MethodGet, path: "/v1/audio/stream", status: 404, code: "route_not_found"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			response := request(t, test.method, fixture.server.URL+test.path, nil)
+			assertJSONResponse(t, response, test.status)
+			if allow := response.Header.Get("Allow"); allow != test.allow {
+				t.Errorf("Allow = %q, want %q", allow, test.allow)
+			}
+			var body errorResponse
+			decodeResponse(t, response, &body)
+			if body.Error.Code != test.code || body.Error.ModelID != test.modelID || body.Error.Message == "" {
+				t.Errorf("error body = %+v", body.Error)
+			}
+		})
+	}
+}
+
+func TestHealthAndReady(t *testing.T) {
+	fixture := newAPIFixture(t, nil, "http://127.0.0.1", false, 8)
+	for _, test := range []struct {
+		path   string
+		status string
+	}{
+		{path: "/healthz", status: "ok"},
+		{path: "/readyz", status: "ready"},
+	} {
+		response := request(t, http.MethodGet, fixture.server.URL+test.path, nil)
+		assertJSONResponse(t, response, http.StatusOK)
+		var body map[string]string
+		decodeResponse(t, response, &body)
+		if body["status"] != test.status {
+			t.Errorf("%s status = %q", test.path, body["status"])
+		}
+	}
+}
+
+type apiFixture struct {
+	server *httptest.Server
+	tasks  *task.Manager
+}
+
+func newAPIFixture(t *testing.T, manifests []manifest.Manifest, upstream string, start bool, capacity int) apiFixture {
+	t.Helper()
+	modelDir := t.TempDir()
+	registry := model.NewRegistry(manifests, modelDir)
+	return newAPIFixtureWithRegistry(t, registry, modelDir, upstream, start, capacity)
+}
+
+func newAPIFixtureWithRegistry(t *testing.T, registry *model.Registry, modelDir, upstream string, start bool, capacity int) apiFixture {
+	t.Helper()
+	manager, err := task.NewManager(task.Config{Dir: t.TempDir(), Workers: 1, QueueCapacity: capacity})
+	if err != nil {
+		t.Fatal(err)
+	}
+	downloader, err := download.New(registry, download.Config{ModelDir: modelDir, HuggingFaceBase: upstream, ModelScopeBase: upstream, RetryBaseDelay: time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	service := control.New(registry, manager, downloader, modelDir)
+	if start {
+		if err := manager.Start(context.Background(), service); err != nil {
+			t.Fatal(err)
+		}
+	}
+	server := httptest.NewServer(httpapi.New(service, manager))
+	t.Cleanup(func() {
+		server.Close()
+		manager.Close()
+	})
+	return apiFixture{server: server, tasks: manager}
+}
+
+func request(t *testing.T, method, url string, body io.Reader) *http.Response {
+	t.Helper()
+	req, err := http.NewRequest(method, url, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	response, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { response.Body.Close() })
+	return response
+}
+
+func operationRequest(t *testing.T, url, method string, body any, expected int) task.View {
+	t.Helper()
+	var reader io.Reader
+	if body != nil {
+		encoded, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reader = bytes.NewReader(encoded)
+	}
+	response := request(t, method, url, reader)
+	assertJSONResponse(t, response, expected)
+	var view task.View
+	decodeResponse(t, response, &view)
+	return view
+}
+
+func waitForTaskHTTP(t *testing.T, baseURL, id string, expected task.Status) task.View {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		response := request(t, http.MethodGet, baseURL+"/api/tasks/"+id, nil)
+		assertJSONResponse(t, response, http.StatusOK)
+		var view task.View
+		decodeResponse(t, response, &view)
+		if view.Status == expected {
+			return view
+		}
+		if view.Status == task.StatusFailed || view.Status == task.StatusCancelled || view.Status == task.StatusSucceeded {
+			t.Fatalf("task = %+v, want %s", view, expected)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for task %s", id)
+	return task.View{}
+}
+
+type errorResponse struct {
+	Error struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+		ModelID string `json:"model_id"`
+	} `json:"error"`
+}
+
+func assertAPIError(t *testing.T, response *http.Response, status int, code, modelID string) {
+	t.Helper()
+	assertJSONResponse(t, response, status)
+	var body errorResponse
+	decodeResponse(t, response, &body)
+	if body.Error.Code != code || modelID != "" && body.Error.ModelID != modelID {
+		t.Errorf("error = %+v, want %s and model %s", body.Error, code, modelID)
+	}
+}
+
+func assertJSONResponse(t *testing.T, response *http.Response, status int) {
+	t.Helper()
+	if response.StatusCode != status {
+		t.Errorf("status = %d, want %d", response.StatusCode, status)
+	}
+	if contentType := response.Header.Get("Content-Type"); contentType != "application/json; charset=utf-8" {
+		t.Errorf("Content-Type = %q", contentType)
+	}
+}
+
+func decodeResponse(t *testing.T, response *http.Response, target any) {
+	t.Helper()
+	if err := json.NewDecoder(response.Body).Decode(target); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type sseEvent struct {
+	name string
+	data string
+}
+
+func readSSE(t *testing.T, reader *bufio.Reader) sseEvent {
+	t.Helper()
+	var event sseEvent
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatal(err)
+		}
+		line = strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r")
+		if line == "" {
+			if event.name != "" {
+				return event
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "event: ") {
+			event.name = strings.TrimPrefix(line, "event: ")
+		}
+		if strings.HasPrefix(line, "data: ") {
+			event.data += strings.TrimPrefix(line, "data: ")
+		}
+	}
+}
+
+func fixtureManifest(id string) manifest.Manifest {
+	return manifest.Manifest{
+		ID: id, Name: "Test model", Capability: manifest.CapabilityASR, Runtime: manifest.RuntimeONNX,
+		Implementation: "sherpa-onnx", Layout: "sherpa-onnx-package",
+		Source: manifest.Source{HuggingFace: "org/repo", Revision: "fixture-revision"},
+		Files:  []string{"model.onnx", "tokens.txt"},
+		FileIntegrity: map[string]manifest.FileIntegrity{
+			"model.onnx": fileIntegrity(modelContent),
+			"tokens.txt": fileIntegrity(tokensContent),
+		},
+	}
+}
+
+func fileIntegrity(content []byte) manifest.FileIntegrity {
+	digest := sha256.Sum256(content)
+	return manifest.FileIntegrity{SizeBytes: int64(len(content)), SHA256: hex.EncodeToString(digest[:])}
+}

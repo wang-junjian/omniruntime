@@ -1,0 +1,173 @@
+import { createHash } from "node:crypto";
+import { mkdir, writeFile } from "node:fs/promises";
+import http from "node:http";
+import path from "node:path";
+
+const revision = "0123456789abcdef0123456789abcdef01234567";
+const files = new Map([
+  ["alpha.bin", Buffer.alloc(64 * 1024).map((_, index) => index % 251)],
+  ["nested/beta.txt", Buffer.from("OmniRuntime small local upstream fixture\n", "utf8")],
+]);
+
+const args = process.argv.slice(2);
+if (args[0] === "--write-manifest") {
+  const directory = args[1];
+  if (!directory) {
+    throw new Error("--write-manifest 需要目录参数");
+  }
+  await mkdir(directory, { recursive: true });
+  const manifest = {
+    id: "tiny-fixture-onnx",
+    name: "Tiny Local HTTP Fixture",
+    capability: "asr",
+    runtime: "onnx",
+    implementation: "fixture-only",
+    layout: "generic",
+    source: {
+      huggingface: "fixture/tiny-model",
+      modelscope: "fixture/tiny-model",
+      revision,
+    },
+    files: [...files.keys()],
+    file_integrity: Object.fromEntries(
+      [...files].map(([name, content]) => [
+        name,
+        { size_bytes: content.length, sha256: createHash("sha256").update(content).digest("hex") },
+      ]),
+    ),
+    capabilities: { streaming: false, languages: ["zh"], voice_clone: false },
+    defaults: {},
+    runtime_options_schema: {},
+    resources: { disk_mb: 1 },
+    license: "Fixture content generated locally for transport verification",
+  };
+  await writeFile(path.join(directory, "tiny-fixture-onnx.json"), `${JSON.stringify(manifest, null, 2)}\n`, { mode: 0o600 });
+  console.log("已写入带真实大小和 SHA-256 的小文件 fixture manifest。");
+  process.exit(0);
+}
+
+const listen = args[0] === "--listen" ? args[1] : "127.0.0.1:18081";
+if (!listen) {
+  throw new Error("--listen 需要地址参数");
+}
+const separator = listen.lastIndexOf(":");
+const hostname = listen.slice(0, separator);
+const port = Number(listen.slice(separator + 1));
+if (!hostname || !Number.isInteger(port) || port < 0 || port > 65535) {
+  throw new Error(`无效监听地址: ${listen}`);
+}
+
+let chunkDelayMs = 0;
+let disconnectNext = true;
+let requests = 0;
+let rangeRequests = 0;
+let disconnects = 0;
+const byPath = new Map();
+const delay = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
+
+async function readJSON(request) {
+  let text = "";
+  for await (const chunk of request) {
+    text += chunk;
+    if (text.length > 16 * 1024) {
+      throw new Error("控制请求过大");
+    }
+  }
+  return JSON.parse(text || "{}");
+}
+
+function upstreamPath(urlPath) {
+  const huggingFacePrefix = "/fixture/tiny-model/resolve/";
+  const modelScopePrefix = "/models/fixture/tiny-model/resolve/";
+  for (const prefix of [huggingFacePrefix, modelScopePrefix]) {
+    if (urlPath.startsWith(`${prefix}${revision}/`)) {
+      return urlPath.slice(`${prefix}${revision}/`.length);
+    }
+  }
+  return null;
+}
+
+const server = http.createServer(async (request, response) => {
+  const urlPath = request.url?.split("?", 1)[0] ?? "/";
+  if (urlPath === "/_fixture/state" && request.method === "GET") {
+    response.setHeader("Content-Type", "application/json");
+    response.end(JSON.stringify({ requests, rangeRequests, disconnects, chunkDelayMs, byPath: Object.fromEntries(byPath) }));
+    return;
+  }
+  if (urlPath === "/_fixture/control" && request.method === "POST") {
+    try {
+      const control = await readJSON(request);
+      if (control.chunkDelayMs !== undefined) {
+        if (!Number.isInteger(control.chunkDelayMs) || control.chunkDelayMs < 0 || control.chunkDelayMs > 5000) {
+          throw new Error("chunkDelayMs 必须是 0 到 5000 的整数");
+        }
+        chunkDelayMs = control.chunkDelayMs;
+      }
+      if (typeof control.disconnectNext === "boolean") {
+        disconnectNext = control.disconnectNext;
+      }
+      response.setHeader("Content-Type", "application/json");
+      response.end(JSON.stringify({ chunkDelayMs, disconnectNext }));
+    } catch (error) {
+      response.statusCode = 400;
+      response.end(JSON.stringify({ error: error instanceof Error ? error.message : "控制请求无效" }));
+    }
+    return;
+  }
+
+  const declaredPath = upstreamPath(urlPath);
+  const content = declaredPath === null ? undefined : files.get(declaredPath);
+  if (!content || request.method !== "GET") {
+    response.statusCode = 404;
+    response.end("fixture not found");
+    return;
+  }
+  requests += 1;
+  byPath.set(urlPath, (byPath.get(urlPath) ?? 0) + 1);
+  const range = /^bytes=(\d+)-$/.exec(request.headers.range ?? "");
+  let offset = 0;
+  if (range) {
+    rangeRequests += 1;
+    offset = Number(range[1]);
+    if (offset >= content.length) {
+      response.statusCode = 416;
+      response.setHeader("Content-Range", `bytes */${content.length}`);
+      response.end();
+      return;
+    }
+    response.statusCode = 206;
+    response.setHeader("Content-Range", `bytes ${offset}-${content.length - 1}/${content.length}`);
+  }
+
+  if (disconnectNext && declaredPath === "alpha.bin" && !range && urlPath.startsWith("/fixture/")) {
+    disconnectNext = false;
+    disconnects += 1;
+    response.setHeader("Content-Length", String(content.length));
+    response.write(content.subarray(0, 1024));
+    setTimeout(() => response.socket?.destroy(), 10);
+    return;
+  }
+
+  response.setHeader("Content-Length", String(content.length - offset));
+  for (let start = offset; start < content.length; start += 1024) {
+    if (request.aborted || response.destroyed || response.socket?.destroyed) {
+      return;
+    }
+    response.write(content.subarray(start, Math.min(start + 1024, content.length)));
+    if (chunkDelayMs > 0) {
+      await delay(chunkDelayMs);
+    }
+  }
+  response.end();
+});
+
+server.listen(port, hostname, () => {
+  console.log(`FIXTURE_READY=http://${hostname}:${server.address().port}`);
+});
+
+function shutdown() {
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(1), 3000).unref();
+}
+process.on("SIGINT", shutdown);
+process.on("SIGTERM", shutdown);
