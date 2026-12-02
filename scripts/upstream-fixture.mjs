@@ -42,7 +42,20 @@ if (args[0] === "--write-manifest") {
     license: "Fixture content generated locally for transport verification",
   };
   await writeFile(path.join(directory, "tiny-fixture-onnx.json"), `${JSON.stringify(manifest, null, 2)}\n`, { mode: 0o600 });
-  console.log("已写入带真实大小和 SHA-256 的小文件 fixture manifest。");
+  const ttsManifest = {
+    ...manifest,
+    id: "tiny-tts-fixture-onnx",
+    name: "Tiny Local TTS Fixture",
+    capability: "tts",
+    capabilities: {
+      streaming: false,
+      languages: ["zh", "en"],
+      voice_clone: false,
+      voices: [{ id: "default", speaker_id: 0 }],
+    },
+  };
+  await writeFile(path.join(directory, "tiny-tts-fixture-onnx.json"), `${JSON.stringify(ttsManifest, null, 2)}\n`, { mode: 0o600 });
+  console.log("已写入带真实大小和 SHA-256 的小文件 ASR/TTS fixture manifest。");
   process.exit(0);
 }
 

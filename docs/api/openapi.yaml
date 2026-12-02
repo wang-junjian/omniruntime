@@ -434,9 +434,12 @@ paths:
       operationId: createSpeech
       summary: 创建语音合成
       description: |
-        后续 OpenAI 兼容 TTS 契约。`model`、`input`、`voice`、`response_format` 和 `speed`
-        是标准字段。音色克隆、风格和流式扩展只放在 `runtime_options`。
-      x-implementation-status: planned
+        OpenAI 兼容非流式 TTS。当前只接受 UTF-8 JSON 并返回单声道 PCM16 WAV。
+        `model`、`input`、`voice` 必填。input 不能全为空白或包含 NUL，最多 4096 个 Unicode code point。
+        voice 必须来自模型 manifest 的 capabilities.voices。response_format 缺省为 wav，speed 缺省为 1。
+        speed 显式 null、非有限值或超出 0.25 至 4 都会拒绝。runtime_options 只接受缺省、null 或空对象。
+        重复键、未知字段和尾随 JSON 返回 invalid_request。成功响应通过 X-OmniRuntime-* 头返回实例和实测指标。
+      x-implementation-status: implemented
       requestBody:
         required: true
         content:
@@ -445,29 +448,29 @@ paths:
               $ref: "#/components/schemas/SpeechRequest"
       responses:
         "200":
-          description: 合成音频或模型声明的流式音频
+          description: |
+            合成 WAV。响应头包含 X-OmniRuntime-Request-Id、X-OmniRuntime-Instance-Id、
+            X-OmniRuntime-Queue-Ms、X-OmniRuntime-Inference-Ms、X-OmniRuntime-Total-Ms、
+            X-OmniRuntime-Output-Audio-Ms、X-OmniRuntime-Implementation 和 X-OmniRuntime-Sha256。
+          headers:
+            X-OmniRuntime-Request-Id:
+              schema: { type: string, format: uuid }
+            X-OmniRuntime-Instance-Id:
+              schema: { type: string, format: uuid }
+            X-OmniRuntime-Queue-Ms:
+              schema: { type: integer, minimum: 0 }
+            X-OmniRuntime-Inference-Ms:
+              schema: { type: integer, minimum: 0 }
+            X-OmniRuntime-Total-Ms:
+              schema: { type: integer, minimum: 0 }
+            X-OmniRuntime-Output-Audio-Ms:
+              schema: { type: integer, minimum: 1 }
+            X-OmniRuntime-Implementation:
+              schema: { type: string, enum: [sherpa-onnx, fixture-only] }
+            X-OmniRuntime-Sha256:
+              schema: { type: string, pattern: "^[0-9a-f]{64}$" }
           content:
-            audio/mpeg:
-              schema:
-                type: string
-                format: binary
             audio/wav:
-              schema:
-                type: string
-                format: binary
-            audio/opus:
-              schema:
-                type: string
-                format: binary
-            audio/aac:
-              schema:
-                type: string
-                format: binary
-            audio/flac:
-              schema:
-                type: string
-                format: binary
-            audio/pcm:
               schema:
                 type: string
                 format: binary
@@ -475,8 +478,18 @@ paths:
           $ref: "#/components/responses/InvalidRequest"
         "404":
           $ref: "#/components/responses/ModelNotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
         "422":
           $ref: "#/components/responses/InvalidRequest"
+        "429":
+          $ref: "#/components/responses/QueueFull"
+        "504":
+          description: 推理排队或执行超时
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "503":
           $ref: "#/components/responses/Unavailable"
   /v1/audio/stream:
@@ -664,6 +677,24 @@ components:
           uniqueItems: true
         voice_clone:
           type: boolean
+        voices:
+          type: array
+          description: TTS 必填且至少一项；voice ID 和 speaker_id 均唯一，speaker_id 非负。ASR 省略。
+          minItems: 1
+          items:
+            $ref: "#/components/schemas/Voice"
+    Voice:
+      type: object
+      additionalProperties: false
+      required: [id, speaker_id]
+      properties:
+        id:
+          type: string
+          minLength: 1
+        speaker_id:
+          type: integer
+          format: int32
+          minimum: 0
     Resources:
       type: object
       additionalProperties: false
@@ -974,27 +1005,30 @@ components:
       properties:
         model:
           type: string
+          example: kokoro-int8-multi-lang-v1_0-onnx
         input:
           type: string
           minLength: 1
+          maxLength: 4096
+          description: 非空白、无 NUL，最多 4096 个 Unicode code point。
         voice:
           type: string
+          example: default
+          description: 必须是模型 manifest capabilities.voices 中的 ID。
         response_format:
           type: string
-          enum: [mp3, opus, aac, flac, wav, pcm]
-          default: mp3
+          enum: [wav]
+          default: wav
         speed:
           type: number
           minimum: 0.25
           maximum: 4
           default: 1
+          description: 显式 null 无效。
         runtime_options:
-          type: object
-          description: 由模型 manifest 声明的扩展参数。
-          example:
-            stream: true
-            voice_clone:
-              ref_audio_file_id: file_xxx
+          type: [object, "null"]
+          maxProperties: 0
+          description: 当前只接受缺省、null 或空对象。
     ChatMessage:
       type: object
       additionalProperties: false

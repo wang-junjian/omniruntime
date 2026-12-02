@@ -7,11 +7,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -25,12 +27,36 @@ import (
 	"github.com/wang-junjian/omniruntime/internal/model"
 	"github.com/wang-junjian/omniruntime/internal/runtime"
 	"github.com/wang-junjian/omniruntime/internal/task"
+	"github.com/wang-junjian/omniruntime/internal/worker"
 )
 
 var (
-	modelContent  = []byte{1, 2, 3}
-	tokensContent = []byte{4, 5}
+	modelContent        = []byte{1, 2, 3}
+	tokensContent       = []byte{4, 5}
+	fixtureWorkerBinary string
 )
+
+func TestMain(m *testing.M) {
+	root, err := filepath.Abs("../..")
+	if err != nil {
+		panic(err)
+	}
+	directory, err := os.MkdirTemp("", "omniruntime-httpapi-test-")
+	if err != nil {
+		panic(err)
+	}
+	fixtureWorkerBinary = filepath.Join(directory, "fixture-worker")
+	build := exec.Command("go", "build", "-o", fixtureWorkerBinary, "./cmd/omniruntime-fixture-worker")
+	build.Dir = root
+	if output, err := build.CombinedOutput(); err != nil {
+		fmt.Fprintf(os.Stderr, "build fixture worker: %v\n%s", err, output)
+		os.RemoveAll(directory)
+		os.Exit(1)
+	}
+	status := m.Run()
+	os.RemoveAll(directory)
+	os.Exit(status)
+}
 
 func TestModelListAndDetail(t *testing.T) {
 	fixture := newAPIFixture(t, []manifest.Manifest{fixtureManifest("z-model"), fixtureManifest("a-model")}, "http://127.0.0.1", false, 8)
@@ -336,6 +362,128 @@ func transcriptionBody(t *testing.T, fields [][2]string, files int) (*bytes.Buff
 	return body, writer.FormDataContentType()
 }
 
+func TestSpeechReturnsVerifiedWAVAndMetrics(t *testing.T) {
+	item := ttsManifest("tts-fixture")
+	fixture := newAPIFixture(t, []manifest.Manifest{item}, "http://127.0.0.1", false, 8)
+	if _, err := fixture.runtime.Load(context.Background(), item, worker.LoadOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	instanceID := fixture.runtime.View(item.ID).InstanceID
+	for attempt := 0; attempt < 2; attempt++ {
+		response := request(t, http.MethodPost, fixture.server.URL+"/v1/audio/speech", strings.NewReader(`{"model":"tts-fixture","input":"你好","voice":"default","speed":1.25}`))
+		if response.StatusCode != http.StatusOK || response.Header.Get("Content-Type") != "audio/wav" {
+			t.Fatalf("speech response = %d %q", response.StatusCode, response.Header.Get("Content-Type"))
+		}
+		content, err := io.ReadAll(response.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(content) < 44 || string(content[:4]) != "RIFF" || int64(len(content)) != response.ContentLength {
+			t.Fatalf("WAV bytes = %d, Content-Length = %d", len(content), response.ContentLength)
+		}
+		digest := sha256.Sum256(content)
+		if response.Header.Get("X-OmniRuntime-Sha256") != hex.EncodeToString(digest[:]) ||
+			response.Header.Get("X-OmniRuntime-Instance-Id") != instanceID ||
+			response.Header.Get("X-OmniRuntime-Implementation") != "fixture-only" ||
+			response.Header.Get("X-OmniRuntime-Output-Audio-Ms") == "" {
+			t.Fatalf("speech headers = %+v", response.Header)
+		}
+	}
+	assertOutputRootEmpty(t, fixture.runtimeRoot)
+}
+
+func TestSpeechRejectsInvalidAndDuplicateJSON(t *testing.T) {
+	item := ttsManifest("tts-fixture")
+	fixture := newAPIFixture(t, []manifest.Manifest{item, fixtureManifest("asr-model")}, "http://127.0.0.1", false, 8)
+	if _, err := fixture.runtime.Load(context.Background(), item, worker.LoadOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name   string
+		body   string
+		status int
+		code   string
+	}{
+		{name: "duplicate", body: `{"model":"tts-fixture","model":"tts-fixture","input":"hello","voice":"default"}`, status: 400, code: "invalid_request"},
+		{name: "unknown", body: `{"model":"tts-fixture","input":"hello","voice":"default","stream":true}`, status: 400, code: "invalid_request"},
+		{name: "trailing", body: `{"model":"tts-fixture","input":"hello","voice":"default"} {}`, status: 400, code: "invalid_request"},
+		{name: "null speed", body: `{"model":"tts-fixture","input":"hello","voice":"default","speed":null}`, status: 400, code: "invalid_request"},
+		{name: "zero speed", body: `{"model":"tts-fixture","input":"hello","voice":"default","speed":0}`, status: 400, code: "invalid_request"},
+		{name: "high speed", body: `{"model":"tts-fixture","input":"hello","voice":"default","speed":4.1}`, status: 400, code: "invalid_request"},
+		{name: "null format", body: `{"model":"tts-fixture","input":"hello","voice":"default","response_format":null}`, status: 400, code: "invalid_request"},
+		{name: "format", body: `{"model":"tts-fixture","input":"hello","voice":"default","response_format":"mp3"}`, status: 422, code: "capability_unsupported"},
+		{name: "runtime options", body: `{"model":"tts-fixture","input":"hello","voice":"default","runtime_options":{"x":1}}`, status: 422, code: "capability_unsupported"},
+		{name: "whitespace input", body: `{"model":"tts-fixture","input":"  ","voice":"default"}`, status: 400, code: "invalid_request"},
+		{name: "NUL input", body: `{"model":"tts-fixture","input":"a\u0000b","voice":"default"}`, status: 400, code: "invalid_request"},
+		{name: "unknown voice", body: `{"model":"tts-fixture","input":"hello","voice":"other"}`, status: 422, code: "capability_unsupported"},
+		{name: "unknown model", body: `{"model":"missing","input":"hello","voice":"default"}`, status: 404, code: "model_not_found"},
+		{name: "wrong capability", body: `{"model":"asr-model","input":"hello","voice":"default"}`, status: 422, code: "capability_unsupported"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			response := request(t, http.MethodPost, fixture.server.URL+"/v1/audio/speech", strings.NewReader(test.body))
+			assertAPIError(t, response, test.status, test.code, "")
+		})
+	}
+	tooLong := strings.Repeat("界", 4097)
+	response := request(t, http.MethodPost, fixture.server.URL+"/v1/audio/speech", strings.NewReader(`{"model":"tts-fixture","input":"`+tooLong+`","voice":"default"}`))
+	assertAPIError(t, response, http.StatusBadRequest, "invalid_request", "")
+}
+
+func TestSpeechResponseWriteFailureClosesOutputLease(t *testing.T) {
+	item := ttsManifest("tts-fixture")
+	fixture := newAPIFixture(t, []manifest.Manifest{item}, "http://127.0.0.1", false, 8)
+	if _, err := fixture.runtime.Load(context.Background(), item, worker.LoadOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/v1/audio/speech", strings.NewReader(`{"model":"tts-fixture","input":"hello","voice":"default"}`))
+	req.Header.Set("Content-Type", "application/json")
+	writer := &earlyFailureWriter{header: make(http.Header), remaining: 17}
+	fixture.server.Config.Handler.ServeHTTP(writer, req)
+	if writer.status != http.StatusOK || writer.writes == 0 {
+		t.Fatalf("writer status = %d writes = %d", writer.status, writer.writes)
+	}
+	assertOutputRootEmpty(t, fixture.runtimeRoot)
+}
+
+type earlyFailureWriter struct {
+	header    http.Header
+	status    int
+	remaining int
+	writes    int
+}
+
+func (w *earlyFailureWriter) Header() http.Header    { return w.header }
+func (w *earlyFailureWriter) WriteHeader(status int) { w.status = status }
+func (w *earlyFailureWriter) Write(p []byte) (int, error) {
+	w.writes++
+	if w.remaining <= 0 {
+		return 0, io.ErrClosedPipe
+	}
+	if len(p) > w.remaining {
+		p = p[:w.remaining]
+	}
+	w.remaining -= len(p)
+	return len(p), io.ErrClosedPipe
+}
+
+func assertOutputRootEmpty(t *testing.T, runtimeRoot string) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for {
+		entries, err := os.ReadDir(filepath.Join(runtimeRoot, "output"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) == 0 {
+			return
+		}
+		if !time.Now().Before(deadline) {
+			t.Fatalf("output entries remain: %+v", entries)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 func TestHealthAndReady(t *testing.T) {
 	fixture := newAPIFixture(t, nil, "http://127.0.0.1", false, 8)
 	for _, test := range []struct {
@@ -358,7 +506,9 @@ func TestHealthAndReady(t *testing.T) {
 type apiFixture struct {
 	server       *httptest.Server
 	tasks        *task.Manager
+	runtime      *runtime.Manager
 	artifactRoot string
+	runtimeRoot  string
 }
 
 func newAPIFixture(t *testing.T, manifests []manifest.Manifest, upstream string, start bool, capacity int) apiFixture {
@@ -382,7 +532,8 @@ func newAPIFixtureWithRegistry(t *testing.T, registry *model.Registry, modelDir,
 	if err != nil {
 		t.Fatal(err)
 	}
-	runtimeManager, err := runtime.NewManager(runtime.Config{ModelDir: modelDir, ArtifactDir: artifacts.Root(), RuntimeDir: t.TempDir()}, artifacts)
+	runtimeRoot := t.TempDir()
+	runtimeManager, err := runtime.NewManager(runtime.Config{ModelDir: modelDir, ArtifactDir: artifacts.Root(), RuntimeDir: runtimeRoot, FixtureBinary: fixtureWorkerBinary}, artifacts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -395,9 +546,10 @@ func newAPIFixtureWithRegistry(t *testing.T, registry *model.Registry, modelDir,
 	server := httptest.NewServer(httpapi.New(service, manager, runtimeManager, artifacts))
 	t.Cleanup(func() {
 		server.Close()
+		_ = runtimeManager.Close(context.Background())
 		manager.Close()
 	})
-	return apiFixture{server: server, tasks: manager, artifactRoot: artifacts.Root()}
+	return apiFixture{server: server, tasks: manager, runtime: runtimeManager, artifactRoot: artifacts.Root(), runtimeRoot: runtimeRoot}
 }
 
 func request(t *testing.T, method, url string, body io.Reader) *http.Response {
@@ -516,6 +668,15 @@ func readSSE(t *testing.T, reader *bufio.Reader) sseEvent {
 			event.data += strings.TrimPrefix(line, "data: ")
 		}
 	}
+}
+
+func ttsManifest(id string) manifest.Manifest {
+	item := fixtureManifest(id)
+	item.Capability = manifest.CapabilityTTS
+	item.Implementation = "fixture-only"
+	item.Layout = "generic"
+	item.Capabilities.Voices = []manifest.Voice{{ID: "default", SpeakerID: 0}}
+	return item
 }
 
 func fixtureManifest(id string) manifest.Manifest {

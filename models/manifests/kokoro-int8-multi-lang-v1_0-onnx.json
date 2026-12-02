@@ -1,0 +1,61 @@
+{
+  "id": "kokoro-int8-multi-lang-v1_0-onnx",
+  "name": "Kokoro int8 Multi Lang v1.0 (ONNX)",
+  "capability": "tts",
+  "runtime": "onnx",
+  "implementation": "sherpa-onnx",
+  "layout": "sherpa-onnx-package",
+  "source": {
+    "huggingface": "csukuangfj/kokoro-int8-multi-lang-v1_0",
+    "revision": "57adb37fc0e8d4bd430cfc1b8f8c2294945b9af2"
+  },
+  "files": [
+    "model.int8.onnx",
+    "voices.bin",
+    "tokens.txt",
+    "lexicon-us-en.txt",
+    "lexicon-zh.txt"
+  ],
+  "file_integrity": {
+    "model.int8.onnx": {
+      "size_bytes": 114202993,
+      "sha256": "75635ea3b85a32d00094dcdd61a258aba87c160f7c264c304a7b3ae9d734195e"
+    },
+    "voices.bin": {
+      "size_bytes": 28200960,
+      "sha256": "1c5a5b983d3d50d8586d437a51f3faa2da7919ce76a013c081e65671a3447c29"
+    },
+    "tokens.txt": {
+      "size_bytes": 687,
+      "sha256": "6ebb6bb288f20f3ae8d004d3c2ca27697da27c037d75e81a60e2a6a663f95425"
+    },
+    "lexicon-us-en.txt": {
+      "size_bytes": 5956885,
+      "sha256": "7daaab53a181be9885b853a8582bf1838186317e5dadacbcef9c426d6fa0da14"
+    },
+    "lexicon-zh.txt": {
+      "size_bytes": 2365182,
+      "sha256": "902bc2d20ac7c449c5ecbbbb23c89d12119c03ed5b8ed27f114f0260c9e35229"
+    }
+  },
+  "capabilities": {
+    "streaming": false,
+    "languages": ["zh", "en"],
+    "voice_clone": false,
+    "voices": [
+      {
+        "id": "default",
+        "speaker_id": 0
+      }
+    ]
+  },
+  "defaults": {
+    "num_threads": 4,
+    "provider": "cpu"
+  },
+  "runtime_options_schema": {},
+  "resources": {
+    "disk_mb": 144
+  },
+  "license": "Apache-2.0"
+}

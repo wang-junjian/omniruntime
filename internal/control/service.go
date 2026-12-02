@@ -32,6 +32,11 @@ func New(registry *model.Registry, tasks *task.Manager, rt *runtime.Manager, art
 	return &Service{registry: registry, tasks: tasks, runtime: rt, artifacts: artifacts, downloader: downloader, modelDir: modelDir}
 }
 
+// ModelManifest returns an immutable manifest copy without reading model files.
+func (s *Service) ModelManifest(id string) (manifest.Manifest, bool) {
+	return s.registry.Manifest(id)
+}
+
 // ListModels returns file truth overlaid with task and runtime truth.
 func (s *Service) ListModels() ([]model.ModelView, error) {
 	views, err := s.registry.List()
@@ -95,8 +100,8 @@ func (s *Service) CreateLoad(modelID string, request LoadRequest) (task.View, er
 	if !found {
 		return task.View{}, &task.Error{Code: "model_not_found", Message: "模型不存在", ModelID: modelID}
 	}
-	if item.Capability != manifest.CapabilityASR || item.Runtime != manifest.RuntimeONNX {
-		return task.View{}, &task.Error{Code: "capability_unsupported", Message: "该模型不是 ONNX ASR", ModelID: modelID}
+	if (item.Capability != manifest.CapabilityASR && item.Capability != manifest.CapabilityTTS) || item.Runtime != manifest.RuntimeONNX {
+		return task.View{}, &task.Error{Code: "capability_unsupported", Message: "该模型不是受支持的 ONNX ASR 或 TTS 模型", ModelID: modelID}
 	}
 	if rt := s.runtime.View(modelID); rt.Status == runtime.StatusReady {
 		return task.View{}, &task.Error{Code: "instance_conflict", Message: "模型已加载", ModelID: modelID}
@@ -195,7 +200,10 @@ func (s *Service) applyRuntimeState(view *model.ModelView) {
 
 func (s *Service) parseLoadOptions(item manifest.Manifest, raw json.RawMessage) (worker.LoadOptions, error) {
 	options := worker.LoadOptions{LanguageHint: "auto"}
-	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+	if item.Capability == manifest.CapabilityTTS {
+		options.LanguageHint = ""
+	}
+	if len(raw) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
 		return options, nil
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))

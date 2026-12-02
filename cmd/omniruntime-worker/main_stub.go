@@ -23,6 +23,7 @@ type stubEngine struct{}
 
 func (e *stubEngine) Implementation() string { return "sherpa-onnx" }
 func (e *stubEngine) Version() string        { return "unavailable" }
+func (e *stubEngine) Capabilities() []string { return []string{"asr", "tts"} }
 func (e *stubEngine) Load(_ context.Context, _ worker.LoadRequest) (worker.LoadResult, error) {
 	return worker.LoadResult{}, &worker.Error{Code: "native_support_not_built", Message: "worker 未使用 sherpa_onnx && cgo 构建标签编译"}
 }

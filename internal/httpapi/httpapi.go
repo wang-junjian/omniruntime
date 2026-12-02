@@ -2,18 +2,22 @@
 package httpapi
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"mime"
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/wang-junjian/omniruntime/internal/artifact"
 	"github.com/wang-junjian/omniruntime/internal/control"
+	"github.com/wang-junjian/omniruntime/internal/manifest"
 	"github.com/wang-junjian/omniruntime/internal/model"
 	"github.com/wang-junjian/omniruntime/internal/runtime"
 	"github.com/wang-junjian/omniruntime/internal/task"
@@ -43,6 +47,7 @@ func New(service *control.Service, tasks *task.Manager, rt *runtime.Manager, art
 	h.mux.HandleFunc("/api/tasks/{id}/cancel", postOnly(h.cancelTask))
 	h.mux.HandleFunc("/api/events", getOnly(h.events))
 	h.mux.HandleFunc("/v1/audio/transcriptions", postOnly(h.transcribe))
+	h.mux.HandleFunc("/v1/audio/speech", postOnly(h.speech))
 	h.mux.HandleFunc("/", h.notFound)
 	return h
 }
@@ -480,6 +485,157 @@ func (h *Handler) transcribe(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeJSON(w, http.StatusOK, map[string]string{"text": result.Output.Text})
 	}
+}
+
+type speechJSON struct {
+	Model          string
+	Input          string
+	Voice          string
+	ResponseFormat string
+	Speed          float64
+	RuntimeOptions json.RawMessage
+}
+
+func (h *Handler) speech(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
+	request, err := decodeSpeechJSON(w, r)
+	if err != nil {
+		writeOperationError(w, err)
+		return
+	}
+	item, found := h.service.ModelManifest(request.Model)
+	if !found {
+		writeError(w, http.StatusNotFound, "model_not_found", "模型不存在", request.Model)
+		return
+	}
+	if item.Capability != manifest.CapabilityTTS {
+		writeError(w, http.StatusUnprocessableEntity, "capability_unsupported", "该模型不是 TTS 模型", request.Model)
+		return
+	}
+	validVoice := false
+	for _, voice := range item.Capabilities.Voices {
+		validVoice = validVoice || voice.ID == request.Voice
+	}
+	if !validVoice {
+		writeError(w, http.StatusUnprocessableEntity, "capability_unsupported", "voice 不在 manifest voices 中", request.Model)
+		return
+	}
+	requestID, err := artifact.NewRequestID()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "生成请求 ID 失败", request.Model)
+		return
+	}
+	result, err := h.runtime.Synthesize(r.Context(), request.Model, runtime.SpeechRequest{
+		RequestID: requestID, Input: request.Input, Voice: request.Voice,
+		ResponseFormat: request.ResponseFormat, Speed: request.Speed, RuntimeOptions: request.RuntimeOptions,
+	})
+	if err != nil {
+		writeOperationError(w, err)
+		return
+	}
+	defer func() {
+		if err := result.Output.Close(); err != nil {
+			log.Printf("close speech output %s: %v", requestID, err)
+		}
+	}()
+
+	totalMS := time.Since(started).Milliseconds()
+	w.Header().Set("Content-Type", "audio/wav")
+	w.Header().Set("Content-Length", fmt.Sprintf("%d", result.Output.Ref.SizeBytes))
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-OmniRuntime-Request-Id", requestID)
+	w.Header().Set("X-OmniRuntime-Instance-Id", result.InstanceID)
+	w.Header().Set("X-OmniRuntime-Queue-Ms", fmt.Sprintf("%d", result.QueueMS))
+	w.Header().Set("X-OmniRuntime-Inference-Ms", fmt.Sprintf("%d", result.InferenceMS))
+	w.Header().Set("X-OmniRuntime-Total-Ms", fmt.Sprintf("%d", totalMS))
+	w.Header().Set("X-OmniRuntime-Output-Audio-Ms", fmt.Sprintf("%d", result.Output.Audio.DurationMS))
+	w.Header().Set("X-OmniRuntime-Implementation", result.Implementation)
+	w.Header().Set("X-OmniRuntime-Sha256", result.Output.Ref.SHA256)
+	w.WriteHeader(http.StatusOK)
+	if _, err := io.CopyN(w, result.Output.File, result.Output.Ref.SizeBytes); err != nil {
+		log.Printf("stream speech response %s: %v", requestID, err)
+	}
+}
+
+func decodeSpeechJSON(w http.ResponseWriter, r *http.Request) (speechJSON, error) {
+	mediaType, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || mediaType != "application/json" || params["charset"] != "" && !strings.EqualFold(params["charset"], "utf-8") {
+		return speechJSON{}, &task.Error{Code: "invalid_request", Message: "Content-Type 必须是 UTF-8 application/json"}
+	}
+	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64*1024))
+	if err != nil {
+		return speechJSON{}, &task.Error{Code: "invalid_request", Message: "speech 请求无效或超过 64 KiB"}
+	}
+	if !utf8.Valid(data) {
+		return speechJSON{}, &task.Error{Code: "invalid_request", Message: "speech 请求必须是 UTF-8"}
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	token, err := decoder.Token()
+	if err != nil || token != json.Delim('{') {
+		return speechJSON{}, &task.Error{Code: "invalid_request", Message: "speech 请求必须是 JSON 对象"}
+	}
+	var request speechJSON
+	request.ResponseFormat = "wav"
+	request.Speed = 1
+	seen := make(map[string]bool)
+	for decoder.More() {
+		token, err := decoder.Token()
+		key, ok := token.(string)
+		if err != nil || !ok {
+			return speechJSON{}, &task.Error{Code: "invalid_request", Message: "speech 对象键无效"}
+		}
+		if seen[key] {
+			return speechJSON{}, &task.Error{Code: "invalid_request", Message: key + " 字段不能重复"}
+		}
+		seen[key] = true
+		var raw json.RawMessage
+		if err := decoder.Decode(&raw); err != nil {
+			return speechJSON{}, &task.Error{Code: "invalid_request", Message: key + " 字段 JSON 无效"}
+		}
+		switch key {
+		case "model", "input", "voice", "response_format":
+			var value string
+			if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) || json.Unmarshal(raw, &value) != nil {
+				return speechJSON{}, &task.Error{Code: "invalid_request", Message: key + " 必须是字符串"}
+			}
+			switch key {
+			case "model":
+				request.Model = value
+			case "input":
+				request.Input = value
+			case "voice":
+				request.Voice = value
+			case "response_format":
+				request.ResponseFormat = value
+			}
+		case "speed":
+			if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) || json.Unmarshal(raw, &request.Speed) != nil ||
+				math.IsNaN(request.Speed) || math.IsInf(request.Speed, 0) || request.Speed < 0.25 || request.Speed > 4 {
+				return speechJSON{}, &task.Error{Code: "invalid_request", Message: "speed 必须是 0.25 到 4 的有限数值，且不能为 null"}
+			}
+		case "runtime_options":
+			request.RuntimeOptions = raw
+		default:
+			return speechJSON{}, &task.Error{Code: "invalid_request", Message: "未知 speech 字段: " + key}
+		}
+	}
+	if _, err := decoder.Token(); err != nil {
+		return speechJSON{}, &task.Error{Code: "invalid_request", Message: "speech 对象未闭合"}
+	}
+	if token, err := decoder.Token(); !errors.Is(err, io.EOF) || token != nil {
+		return speechJSON{}, &task.Error{Code: "invalid_request", Message: "speech 请求只能包含一个 JSON 对象"}
+	}
+	if !seen["model"] || request.Model == "" || !seen["voice"] || request.Voice == "" {
+		return speechJSON{}, &task.Error{Code: "invalid_request", Message: "model 和 voice 必须是非空字符串", ModelID: request.Model}
+	}
+	if !seen["input"] || strings.TrimSpace(request.Input) == "" || strings.ContainsRune(request.Input, '\x00') ||
+		utf8.RuneCountInString(request.Input) > 4096 {
+		return speechJSON{}, &task.Error{Code: "invalid_request", Message: "input 必须是非空白、无 NUL 且不超过 4096 个 code point 的字符串", ModelID: request.Model}
+	}
+	if request.ResponseFormat != "wav" {
+		return speechJSON{}, &task.Error{Code: "capability_unsupported", Message: "response_format 只支持 wav", ModelID: request.Model}
+	}
+	return request, nil
 }
 
 func readMultipartField(reader io.Reader, limit int64) ([]byte, error) {

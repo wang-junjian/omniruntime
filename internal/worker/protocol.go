@@ -81,7 +81,7 @@ type LoadRequest struct {
 	Options   LoadOptions       `json:"runtime_options"`
 }
 
-// LoadResult reports the actual instance limits and recognizer configuration.
+// LoadResult reports the actual instance limits and engine configuration.
 type LoadResult struct {
 	InstanceID     string      `json:"model_instance_id"`
 	Capabilities   []string    `json:"capabilities"`
@@ -89,6 +89,8 @@ type LoadResult struct {
 	MaxConcurrency int         `json:"max_concurrency"`
 	QueueCapacity  int         `json:"queue_capacity"`
 	Options        LoadOptions `json:"runtime_options"`
+	SampleRate     int         `json:"sample_rate,omitempty"`
+	NumSpeakers    int         `json:"num_speakers,omitempty"`
 }
 
 // UnloadRequest marks the worker draining before the main service terminates the process.
@@ -115,8 +117,10 @@ type CancelResult struct {
 
 // StandardOptions contains only OpenAI fields supported by the selected instance.
 type StandardOptions struct {
-	ResponseFormat string `json:"response_format,omitempty"`
-	Language       string `json:"language,omitempty"`
+	ResponseFormat string   `json:"response_format,omitempty"`
+	Language       string   `json:"language,omitempty"`
+	Voice          string   `json:"voice,omitempty"`
+	Speed          *float64 `json:"speed,omitempty"`
 }
 
 // Deadlines bounds queueing and execution independently.
@@ -125,9 +129,10 @@ type Deadlines struct {
 	InferenceTimeoutMS int64 `json:"inference_timeout_ms"`
 }
 
-// InferenceInput carries file references, never JSON base64 audio.
+// InferenceInput carries text or file references, never JSON base64 audio.
 type InferenceInput struct {
-	Artifacts []ArtifactRef `json:"artifacts"`
+	Text      string        `json:"text,omitempty"`
+	Artifacts []ArtifactRef `json:"artifacts,omitempty"`
 }
 
 // InferRequest is the non-streaming ASR request.
@@ -142,14 +147,16 @@ type InferRequest struct {
 
 // InferenceUsage distinguishes audio duration from processing time.
 type InferenceUsage struct {
-	InputAudioMS int64 `json:"input_audio_ms"`
+	InputAudioMS  int64 `json:"input_audio_ms"`
+	OutputAudioMS int64 `json:"output_audio_ms,omitempty"`
 }
 
 // InferenceOutput contains actual model output and measured audio usage.
 type InferenceOutput struct {
-	Text     string         `json:"text"`
-	Language string         `json:"language,omitempty"`
-	Usage    InferenceUsage `json:"usage"`
+	Text      string         `json:"text"`
+	Language  string         `json:"language,omitempty"`
+	Artifacts []ArtifactRef  `json:"artifacts,omitempty"`
+	Usage     InferenceUsage `json:"usage"`
 }
 
 // InferenceMetrics carries worker timings. The stage 3 worker queue is empty, so QueueMS is zero.

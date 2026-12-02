@@ -16,12 +16,15 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/wang-junjian/omniruntime/internal/artifact"
 )
 
 // Engine is implemented by real and fixture workers.
 type Engine interface {
 	Implementation() string
 	Version() string
+	Capabilities() []string
 	Load(ctx context.Context, request LoadRequest) (LoadResult, error)
 	Infer(ctx context.Context, request InferRequest) (InferenceResult, error)
 	Close() error
@@ -136,7 +139,7 @@ func (s *server) health(w http.ResponseWriter, r *http.Request) {
 		Result: mustMarshal(Health{
 			ProtocolVersion: ProtocolVersion,
 			Status:          status,
-			Capabilities:    []string{"asr"},
+			Capabilities:    s.engine.Capabilities(),
 			Runtimes:        []string{"onnx"},
 			Implementations: []string{s.engine.Implementation()},
 			WorkerVersion:   s.engine.Version(),
@@ -381,6 +384,24 @@ func writeError(w http.ResponseWriter, envelope Envelope, code, message string, 
 func writeEngineError(w http.ResponseWriter, envelope Envelope, err error) {
 	if errors.Is(err, context.Canceled) {
 		writeError(w, envelope, "cancelled", "推理已取消", http.StatusConflict)
+		return
+	}
+	var artifactErr *artifact.Error
+	if errors.As(err, &artifactErr) {
+		status := http.StatusUnprocessableEntity
+		switch artifactErr.Code {
+		case "invalid_request", "unauthorized_path":
+			status = http.StatusBadRequest
+		case "artifact_too_large":
+			status = http.StatusRequestEntityTooLarge
+		case "cancelled", "model_not_loaded", "instance_conflict":
+			status = http.StatusConflict
+		case "queue_full":
+			status = http.StatusTooManyRequests
+		case "worker_not_ready":
+			status = http.StatusServiceUnavailable
+		}
+		writeError(w, envelope, artifactErr.Code, artifactErr.Message, status)
 		return
 	}
 	var engineErr *Error

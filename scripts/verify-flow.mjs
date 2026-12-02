@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import { createHash } from "node:crypto";
 import { createWriteStream } from "node:fs";
-import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 function parseArgs(args) {
@@ -155,6 +156,22 @@ async function createLoad(baseURL = goURL) {
 
 async function createUnload(baseURL = goURL) {
   return (await jsonRequest(baseURL, "/api/models/tiny-fixture-onnx/unload", { method: "POST", body: {}, expected: 202 })).payload;
+}
+
+async function createTTSDownload(baseURL = goURL) {
+  return (await jsonRequest(baseURL, "/api/models/download", { method: "POST", body: { model_id: "tiny-tts-fixture-onnx" }, expected: 202 })).payload;
+}
+
+async function createTTSLoad(baseURL = goURL) {
+  return (await jsonRequest(baseURL, "/api/models/tiny-tts-fixture-onnx/load", { method: "POST", body: {}, expected: 202 })).payload;
+}
+
+async function createTTSUnload(baseURL = goURL) {
+  return (await jsonRequest(baseURL, "/api/models/tiny-tts-fixture-onnx/unload", { method: "POST", body: {}, expected: 202 })).payload;
+}
+
+async function getTTSModel(baseURL = goURL) {
+  return (await jsonRequest(baseURL, "/api/models/tiny-tts-fixture-onnx")).payload;
 }
 
 async function waitTask(id, expected = "succeeded", baseURL = goURL) {
@@ -323,11 +340,46 @@ async function transcribe(baseURL, wavBuffer, { expected = 200, responseFormat =
   return { response, payload };
 }
 
+async function speech(baseURL, { raw, body, expected = 200 } = {}) {
+  const response = await fetch(`${baseURL}/v1/audio/speech`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: raw ?? JSON.stringify(body ?? { model: "tiny-tts-fixture-onnx", input: "你好，OmniRuntime。", voice: "default", speed: 1 }),
+    signal: AbortSignal.timeout(10000),
+  });
+  if (expected !== 200) {
+    const payload = await response.json().catch(() => null);
+    assert.equal(response.status, expected, `speech: ${JSON.stringify(payload)}`);
+    return { response, payload };
+  }
+  const audio = Buffer.from(await response.arrayBuffer());
+  assert.equal(response.status, 200, `speech status ${response.status}: ${audio.toString("utf8")}`);
+  assert.equal(response.headers.get("content-type"), "audio/wav");
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  assert.ok(audio.length > 46);
+  assert.equal(audio.toString("ascii", 0, 4), "RIFF");
+  assert.equal(audio.readUInt32LE(4) + 8, audio.length);
+  assert.equal(audio.readUInt16LE(20), 1);
+  assert.equal(audio.readUInt16LE(22), 1);
+  assert.equal(audio.readUInt32LE(24), 24000);
+  assert.equal(audio.readUInt16LE(34), 16);
+  assert.ok(audio.readUInt32LE(40) > 0);
+  assert.equal(Number(response.headers.get("content-length")), audio.length);
+  const digest = createHash("sha256").update(audio).digest("hex");
+  assert.equal(response.headers.get("x-omniruntime-sha256"), digest);
+  for (const field of ["queue-ms", "inference-ms", "total-ms", "output-audio-ms"]) {
+    const value = Number(response.headers.get(`x-omniruntime-${field}`));
+    assert.ok(Number.isInteger(value) && value >= 0, `${field} 必须是非负整数`);
+  }
+  assert.ok(Number(response.headers.get("x-omniruntime-output-audio-ms")) > 0);
+  return { response, audio };
+}
+
 async function main() {
   await waitForServer(`${upstreamURL}/_fixture/state`);
   await startGo();
   const initialModels = (await jsonRequest(goURL, "/api/models")).payload.models;
-  assert.deepEqual(initialModels.map((model) => model.manifest.id).sort(), ["sensevoice-small-onnx", "tiny-fixture-onnx"]);
+  assert.deepEqual(initialModels.map((model) => model.manifest.id).sort(), ["kokoro-int8-multi-lang-v1_0-onnx", "sensevoice-small-onnx", "tiny-fixture-onnx", "tiny-tts-fixture-onnx"]);
   const senseVoice = initialModels.find((model) => model.manifest.id === "sensevoice-small-onnx");
   assert.equal(senseVoice.status, "not_downloaded");
   assert.equal(senseVoice.manifest.source.revision, "2365baeacb507f821a0c8120fcee3d484dba7a07");
@@ -454,8 +506,45 @@ async function main() {
   assertRuntime(await getModel(), "stopped");
   console.log("通过: 已加载模型 delete 先停止 worker 再删除文件。");
 
+  task = await createTTSDownload();
+  await waitTask(task.id);
+  task = await createTTSLoad();
+  await waitTask(task.id);
+  const ttsLoaded = await getTTSModel();
+  assertRuntime(ttsLoaded, "ready");
+  assert.deepEqual(ttsLoaded.manifest.capabilities.voices, [{ id: "default", speaker_id: 0 }]);
+  const ttsInstance = ttsLoaded.runtime.model_instance_id;
+  const firstSpeech = await speech(goURL);
+  assert.equal(firstSpeech.response.headers.get("x-omniruntime-instance-id"), ttsInstance);
+  assert.equal(firstSpeech.response.headers.get("x-omniruntime-implementation"), "fixture-only");
+  const secondSpeech = await speech(goURL);
+  assert.equal(secondSpeech.response.headers.get("x-omniruntime-instance-id"), ttsInstance, "两次 speech 必须复用同一实例");
+  assert.deepEqual(firstSpeech.audio, secondSpeech.audio, "相同 fixture 输入必须产生确定性 WAV");
+  console.log("通过: TTS fixture 下载、加载、两次同实例 24 kHz PCM16 WAV、响应摘要和指标。");
+
+  for (const test of [
+    { name: "重复 model", raw: `{"model":"tiny-tts-fixture-onnx","model":"tiny-tts-fixture-onnx","input":"hello","voice":"default"}`, status: 400, code: "invalid_request" },
+    { name: "未知字段", body: { model: "tiny-tts-fixture-onnx", input: "hello", voice: "default", stream: true }, status: 400, code: "invalid_request" },
+    { name: "null speed", body: { model: "tiny-tts-fixture-onnx", input: "hello", voice: "default", speed: null }, status: 400, code: "invalid_request" },
+    { name: "速度超限", body: { model: "tiny-tts-fixture-onnx", input: "hello", voice: "default", speed: 4.1 }, status: 400, code: "invalid_request" },
+    { name: "格式未实现", body: { model: "tiny-tts-fixture-onnx", input: "hello", voice: "default", response_format: "mp3" }, status: 422, code: "capability_unsupported" },
+    { name: "未知 voice", body: { model: "tiny-tts-fixture-onnx", input: "hello", voice: "other" }, status: 422, code: "capability_unsupported" },
+    { name: "非空 runtime options", body: { model: "tiny-tts-fixture-onnx", input: "hello", voice: "default", runtime_options: { speed: 2 } }, status: 422, code: "capability_unsupported" },
+    { name: "NUL 文本", body: { model: "tiny-tts-fixture-onnx", input: "a\u0000b", voice: "default" }, status: 400, code: "invalid_request" },
+  ]) {
+    const invalid = await speech(goURL, { raw: test.raw, body: test.body, expected: test.status });
+    assert.equal(invalid.payload.error.code, test.code, test.name);
+  }
+  console.log("通过: speech 严格 JSON、speed、voice、response_format 和 runtime_options 错误。");
+  assert.equal((await readdir(path.join(options["runtime-dir"], "output"))).length, 0, "speech 成功后输出请求和空实例目录必须清理");
+  task = await createTTSUnload();
+  await waitTask(task.id);
+  assertRuntime(await getTTSModel(), "stopped");
+  assert.equal((await readdir(path.join(options["runtime-dir"], "output"))).length, 0);
+  console.log("通过: TTS 卸载和输出清理。");
+
   await startWeb();
-  for (const [route, text] of [["/", "我的模型"], ["/tasks", "任务"], ["/playground", "Playground"]]) {
+  for (const [route, text] of [["/", "我的模型"], ["/tasks", "任务"], ["/playground", "Playground"], ["/playground", "语音合成"]]) {
     const response = await fetch(`${webURL}${route}`);
     assert.equal(response.status, 200);
     assert.match(await response.text(), new RegExp(text));
@@ -487,6 +576,21 @@ async function main() {
   }
   assert.equal((await getModel(webURL)).status, "not_downloaded");
   console.log("通过: standalone 模型页/任务页、同源 REST、SSE 和保留未知文件的删除。");
+
+  task = await createTTSLoad(webURL);
+  await waitTask(task.id, "succeeded", webURL);
+  const webTTSLoaded = await getTTSModel(webURL);
+  assertRuntime(webTTSLoaded, "ready");
+  const webSpeech = await speech(webURL);
+  assert.equal(webSpeech.response.headers.get("x-omniruntime-instance-id"), webTTSLoaded.runtime.model_instance_id);
+  assert.equal(webSpeech.response.headers.get("x-omniruntime-implementation"), "fixture-only");
+  task = await createTTSUnload(webURL);
+  await waitTask(task.id, "succeeded", webURL);
+  assert.equal((await readdir(path.join(options["runtime-dir"], "output"))).length, 0);
+  task = await jsonRequest(webURL, "/api/models/tiny-tts-fixture-onnx", { method: "DELETE", expected: 202 }).then((result) => result.payload);
+  await waitTask(task.id, "succeeded", webURL);
+  assert.equal((await getTTSModel(webURL)).status, "not_downloaded");
+  console.log("通过: standalone 独立 TTS Playground、同源 JSON/WAV、卸载和删除。");
 }
 
 async function readDirSafe(dir) {
@@ -500,7 +604,7 @@ async function readDirSafe(dir) {
 
 try {
   await main();
-  console.log("阶段 2/3 真实本地集成验收全部通过。未运行真实 ASR。");
+  console.log("阶段 2/3/4 真实本地集成验收全部通过。未运行真实 ASR 或 TTS。");
 } finally {
   await stopWeb();
   await stopGo("SIGKILL");

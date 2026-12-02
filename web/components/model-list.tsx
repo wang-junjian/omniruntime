@@ -32,7 +32,7 @@ export function ModelList() {
     onSuccess: recordTask,
   });
   const deleteMutation = useMutation({ mutationFn: deleteModel, onSuccess: recordTask });
-  const loadMutation = useMutation({ mutationFn: loadModel, onSuccess: recordTask });
+  const loadMutation = useMutation({ mutationFn: (modelID: string) => loadModel(modelID), onSuccess: recordTask });
   const unloadMutation = useMutation({ mutationFn: unloadModel, onSuccess: recordTask });
   const cancelMutation = useMutation({ mutationFn: cancelTask, onSuccess: recordTask });
   const operationPending =
@@ -139,7 +139,7 @@ function ModelRow({ model, activeTask, latestTask, operationPending, onDownload,
   const runtimeLoading = model.runtime.status === "loading";
   const runtimeUnloading = model.runtime.status === "unloading";
   const canLoad =
-    model.manifest.capability === "asr" &&
+    (model.manifest.capability === "asr" || model.manifest.capability === "tts") &&
     model.manifest.runtime === "onnx" &&
     model.status === "downloaded" &&
     (model.runtime.status === "stopped" || model.runtime.status === "failed") &&

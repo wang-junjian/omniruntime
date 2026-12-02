@@ -10,6 +10,24 @@ if [[ ! -f "$SHERPA_DIR/include/sherpa-onnx/c-api/c-api.h" || ! -d "$SHERPA_DIR/
   exit 1
 fi
 SHERPA_DIR="$(cd -- "$SHERPA_DIR" && pwd -P)"
+LIBRARY="$SHERPA_DIR/lib/libsherpa-onnx-c-api.dylib"
+if [[ ! -f "$LIBRARY" ]]; then
+  printf '缺少 sherpa-onnx C API 动态库: %s\n' "$LIBRARY" >&2
+  exit 1
+fi
+SYMBOLS="$(nm -gU "$LIBRARY")"
+for SYMBOL in \
+  SherpaOnnxCreateOfflineTts \
+  SherpaOnnxDestroyOfflineTts \
+  SherpaOnnxOfflineTtsGenerateWithConfig \
+  SherpaOnnxDestroyOfflineTtsGeneratedAudio \
+  SherpaOnnxOfflineTtsSampleRate \
+  SherpaOnnxOfflineTtsNumSpeakers; do
+  if ! grep -q "$SYMBOL" <<<"$SYMBOLS"; then
+    printf 'sherpa-onnx 动态库缺少 TTS 符号: %s\n' "$SYMBOL" >&2
+    exit 1
+  fi
+done
 mkdir -p "$OUT_DIR"
 OUT_DIR="$(cd -- "$OUT_DIR" && pwd -P)"
 

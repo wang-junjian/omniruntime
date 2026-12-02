@@ -1,0 +1,46 @@
+ts	phase	decision	why	evidence	result
+2026-12-01T13:21:30Z	baseline	运行阶段 0 到 3 默认验收	先证明现有 ASR 和模型管理基线可用	scripts/verify.sh	tests green
+2026-12-01T13:21:30Z	design	用三个独立候选比较 TTS 数据形状	协议、输出清理和队列所有权会影响整个实现	/tmp/arena-omniruntime-tts/	open
+2026-12-01T13:21:30Z	model	选择 Kokoro 多语言 v1.0 五个必要文件	官方 C 示例只需要模型、音色、tokens 和中英文词表	/tmp/omniruntime-kokoro-c-example.65RQfy/kokoro.c	revision and license verified
+2026-12-01T13:21:30Z	model	使用固定 revision 和实际文件摘要	manifest 不能写入猜测的大小或 SHA-256	/tmp/omniruntime-kokoro-model-blobs.json	362084270 bytes; model download open
+2026-12-01T13:21:52Z	design	主服务验证并解码 worker 输出 WAV	文件名、大小和摘要正确仍不能证明音频格式正确	internal/worker/artifact.go	chosen
+2026-12-01T13:21:53Z	ui	Playground 使用 ASR 和 TTS 页签及原生播放器	保留现有管理界面并只增加阶段 4 必需控件	web/components/playground.tsx	chosen
+2026-12-01T13:23:05Z	model	停止零字节的 hf 权重下载并改用 curl 续传	hf 进程超过十分钟没有下载任何权重字节	/tmp/omniruntime-kokoro-model.qYqnsP/.cache/huggingface/download/	curl retry open
+2026-12-01T13:25:46Z	model	Hugging Face 权重下载过慢后切换官方 GitHub 模型包	curl 只取得 3428352 字节且无法在本次交付内完成	/tmp/omniruntime-kokoro-model-curl.gRTsC3/model.onnx	release download open; hash must match HF LFS
+2026-12-01T13:27:37Z	model	官方 GitHub 包同样过慢后改用 hf-mirror	两条官方直连都只写入约 3.5 MiB，瓶颈不是 hf CLI	/tmp/omniruntime-kokoro-release.q7D2fR/kokoro.tar.bz2	mirror download open; SHA-256 gate unchanged
+2026-12-01T13:29:23Z	model	改用 114202993 字节的官方 Kokoro int8 模型	全精度权重经三个渠道都无法取得，int8 保留同模型和必要词表	/tmp/omniruntime-kokoro-int8-info.*/info.json	revision 57adb37fc0e8d4bd430cfc1b8f8c2294945b9af2; download open
+2026-12-02T01:06:27Z	model	int8 与全精度仓库的 LICENSE 使用同一 Git blob	已读取全精度仓库 Apache-2.0 正文，blob d6456956 证明 int8 内容相同	/tmp/omniruntime-kokoro-int8-info.*/info.json	Apache-2.0 verified
+2026-12-02T01:06:27Z	design	两个有效候选采用共享 infer 和独立输出根	第三个候选因额度退出，没有产出文件	/tmp/arena-omniruntime-tts/candidate-1/design.md, /tmp/arena-omniruntime-tts/candidate-2/design.md	cross-judge open
+2026-12-02T01:07:28Z	model	停止全部连接超时的 16 路下载	分段请求均未能连接 Hugging Face，继续重试只产生重复超时	/tmp/omniruntime-kokoro-int8-range-rxOaZS/	real Kokoro inference blocked; implementation proceeds with verified metadata
+2026-12-02T01:08:46Z	design	选择 candidate-2 并嫁接共享 PCM16 writer	candidate-2 完整覆盖输出租约和 WAV 校验，candidate-1 的 writer 让真实与 fixture 共用发布路径	/tmp/arena-omniruntime-tts/synthesis.md	judge pending; int8 metadata fixed
+2026-12-02T01:13:35Z	design	交叉评审同意 candidate-2 并补充一次性交付和 CopyN	评审发现模型页 ASR-only 入口和 speed null 边界	/tmp/arena-omniruntime-tts/synthesis.md	corrections sent to implementation owner
+2026-12-02T01:13:35Z	model	通过 gh 下载官方 int8 包并完成五文件校验	GitHub API 和下载通道可用，资产及 HF 文件摘要均匹配	/tmp/omniruntime-stage4-int8-models.b6EZlg/kokoro-int8-multi-lang-v1_0-onnx/	150726707 bytes verified; real TTS ready to run
+2026-12-02T01:15:40Z	implementation	实现从 manifest 和 worker 协议开始	先固定共享数据形状，再改并发和输出文件逻辑	internal/manifest/manifest.go, internal/worker/protocol.go	in progress
+2026-12-02T01:18:50Z	implementation	manifest 与 WAV 单元测试通过	先验证外部模型类型和音频边界，再接共享推理	go test ./internal/manifest ./internal/wav	tests green
+2026-12-02T01:22:58Z	implementation	manifest、WAV 和输出存储 race 检查通过	在并发重构前固定边界行为	go test -race ./internal/manifest ./internal/wav ./internal/artifact	tests green
+2026-12-02T01:25:36Z	implementation	中间全量测试发现 fixtureEngine 缺少 Capabilities	Engine 接口已扩展而 fixture 实现尚未跟进	go test ./...	FAIL open; sent to implementation owner
+2026-12-02T01:26:06Z	implementation	fixture 能力接口修正后全量 Go 测试通过	前一条失败已修复，所有包重新编译和测试	go test ./...	tests green
+2026-12-02T01:27:41Z	verification	TTS 运行时测试暴露两个测试时序错误	空目录在迟到输出创建前会假通过，环境变量必须在 worker 启动前设置	internal/runtime/manager_test.go	FAIL open; fix test observation before production changes
+2026-12-02T01:28:15Z	verification	TTS 运行时测试修正后通过	测试先等 RPC 收敛并在 worker 启动前设置损坏开关	go test ./internal/runtime	tests green
+2026-12-02T01:35:57Z	verification	HTTP 清理断言一次失败后连续复测通过	失败发生在实现者持续写入期间，目标 20 次和完整包 10 次未复现	go test -count=20 -run TestSpeechReturnsVerifiedWAVAndMetrics ./internal/httpapi	INCONCLUSIVE first failure; later tests green; final race required
+2026-12-02T01:41:05Z	verification	开始真实 Kokoro 两次同实例验收	五个模型文件已校验，真实 worker 已成功 cgo 编译	scripts/verify-real-onnx-tts.sh	running
+2026-12-02T01:44:27Z	verification	首次真实 Kokoro load 返回 inference_failed	no-tts 库的导出符号实际是不可用 stub，符号检查不能证明能力	/var/folders/gm/qdt4nkv91g3g3vb5kjtfqk2h0000gn/T/omniruntime-real-tts.rngyDs/runtime/2899636c-6418-4c87-b4ac-1270a419b9b4.log	FAIL root cause identified
+2026-12-02T01:44:27Z	model	切换 sherpa v2.0.3 官方完整 shared 包	只有完整包启用 TTS，版本保持不变	/tmp/omniruntime-sherpa-full.RuTkMD/	asset SHA-256 verified; full worker built; real rerun open
+2026-12-02T01:44:51Z	verification	完整包真实 Kokoro 两次同实例验收通过	真实 WAV 24000 Hz、非零采样、摘要、指标、PID Wait 和清理均通过	scripts/verify-real-onnx-tts.sh	tests green; instance 864b0c20-b380-46c2-a974-0ac3fb45d7d2
+2026-12-02T01:45:57Z	verification	完整包真实 SenseVoice ASR 回归通过	两次同实例返回完整参考文本，进程退出和 artifact 清理通过	scripts/verify-real-onnx-asr.sh	tests green; instance a7e677b6-2ff0-4bb7-9690-72155c1a841d
+2026-12-02T01:55:43Z	verification	全量 Go race 非缓存验收通过	ASR、TTS、HTTP、输出租约和并发测试均通过	go test -race -count=1 ./...	tests green
+2026-12-02T01:58:27Z	review	no-comments 审查接受四项最小修正	删除复述注释和常量别名，取消 nil 交付宽容，严格处理输出目录读取错误	internal/runtime/manager.go, internal/wav/wav.go, scripts/verify-flow.mjs	0 reviewer edits; 0 deletions applied yet; fixes sent
+2026-12-02T02:03:21Z	verification	主会话最终默认验收通过	阶段 0 至 4 的 Go、Web、OpenAPI、ASR 和 fixture TTS 集成全部通过	scripts/verify.sh	tests green; ports 18280/13200/18281
+2026-12-02T02:25:35Z	review	真实浏览器发现 TanStack context 被误作 runtime_options	UI load 返回 422 且错误明确指出 client 字段	docs/acceptance/004-kokoro-tts.md	root cause fixed in web/components/model-list.tsx
+2026-12-02T02:25:35Z	verification	真实 UI 加载、Kokoro 合成和 WAV 播放通过	修复后 HTTP、控制台和页面错误均为 0，播放进度大于零，卸载和清理完成	docs/acceptance/004-playground.png	tests green; instance f33f511a-e857-4cc4-b3c6-596f2edb4774
+2026-12-02T02:28:08Z	verification	UI 修复后的最终默认验收通过	所有阶段 0 至 4 本地集成和 Web 构建在当前代码上通过	scripts/verify.sh	tests green; ports 18480/13400/18481
+2026-12-02T02:28:08Z	verification	真实 worker 动态库和绝对 LC_RPATH 已核对	C API 使用 rpath，完整包 lib 路径存在	/tmp/omniruntime-stage4-full-worker/omniruntime-worker	otool checks green
+2026-12-02T02:28:08Z	review	no-comments 修正已完成并通过后续验收	一条复述注释、一个别名、nil 宽容和 catch-all 新断言已处理	internal/runtime/manager.go, scripts/verify-flow.mjs	1 comment deleted; 0 restored; 0 reruns; no encoding offers
+2026-12-02T02:28:52Z	audit	更正早期 UI 页签决策为独立 ASR/TTS 区域	实际实现采用两个独立组件，未使用页签；本行取代早期 UI 选择	web/app/playground/page.tsx, web/components/speech-playground.tsx	actual implementation verified in browser
+2026-12-02T02:55:52Z	audit	真实 TTS 和 ASR 均由主会话及实现者各运行一次	不同实例 ID 对应不同独立运行，验收文档记录实现者运行，日志记录主会话运行	docs/acceptance/004-kokoro-tts.md	clarified; no result changed
+2026-12-02T02:55:52Z	audit	首次独立证据复核因 429 中断后换用新上下文	中断返回的只是待核查项，不能当最终审查结论	decisions.tsv	fresh independent review running
+2026-12-02T03:00:31Z	review	输出 Stage 与旧请求清理存在实例目录竞态	新请求检查实例目录后，旧清理可能先删除空目录，导致 request Mkdir ENOENT	internal/artifact/output.go	reproduction and root-cause fix open
+2026-12-02T03:01:19Z	audit	更正第三候选为额度错误后迟到产出	candidate-3/design.md 现已存在且核心方案与所选共享 infer 一致；早期无产出描述不再成立	/tmp/arena-omniruntime-tts/candidate-3/design.md	corrected; no technical change or graft required
+2026-12-02T03:09:08Z	review	输出实例目录竞态已复现并修复	Stage 对合法 ENOENT 重建并复核实例目录后只重试一次，其他错误不变	internal/artifact/output.go, internal/artifact/output_test.go	reproduction red before; artifact tests and race green after
+2026-12-02T03:11:41Z	verification	竞态修复后的全量 race 和默认验收通过	当前最终代码通过全部 Go 包、Web、OpenAPI 和 ASR/TTS 集成	go test -race -count=1 ./..., scripts/verify.sh	tests green; ports 18580/13500/18581
+2026-12-02T03:11:41Z	verification	竞态修复后的真实 Kokoro 和 SenseVoice 均通过	最终真实 worker 完成两次同实例 TTS 和 ASR，PID 退出且清理完成	scripts/verify-real-onnx-tts.sh, scripts/verify-real-onnx-asr.sh	tests green; TTS 1795d78b-b61a-442c-9603-21332b2f20d3; ASR dc4e0d1e-9dfc-45f1-8169-094a38df871c

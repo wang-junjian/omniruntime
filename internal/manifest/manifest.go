@@ -63,11 +63,18 @@ type FileIntegrity struct {
 	SHA256    string `json:"sha256"`
 }
 
+// Voice maps a public voice ID to the engine's speaker ID.
+type Voice struct {
+	ID        string `json:"id"`
+	SpeakerID int32  `json:"speaker_id"`
+}
+
 // Capabilities describes details that are true for the selected implementation.
 type Capabilities struct {
 	Streaming  bool     `json:"streaming"`
 	Languages  []string `json:"languages"`
 	VoiceClone bool     `json:"voice_clone"`
+	Voices     []Voice  `json:"voices,omitempty"`
 }
 
 // Resources contains verified resource requirements. RAMMB zero means unspecified.
@@ -242,6 +249,30 @@ func (m Manifest) validate() error {
 		}
 		seenLanguages[language] = struct{}{}
 	}
+	if m.Capability == CapabilityTTS && len(m.Capabilities.Voices) == 0 {
+		return errors.New("TTS capabilities.voices must declare at least one voice")
+	}
+	if m.Capability != CapabilityTTS && len(m.Capabilities.Voices) != 0 {
+		return errors.New("capabilities.voices is only valid for TTS")
+	}
+	seenVoiceIDs := make(map[string]struct{}, len(m.Capabilities.Voices))
+	seenSpeakerIDs := make(map[int32]struct{}, len(m.Capabilities.Voices))
+	for _, voice := range m.Capabilities.Voices {
+		if strings.TrimSpace(voice.ID) == "" || voice.ID != strings.TrimSpace(voice.ID) {
+			return errors.New("capabilities.voices IDs must be non-empty and unpadded")
+		}
+		if voice.SpeakerID < 0 {
+			return fmt.Errorf("voice %q has a negative speaker_id", voice.ID)
+		}
+		if _, exists := seenVoiceIDs[voice.ID]; exists {
+			return fmt.Errorf("duplicate voice ID %q", voice.ID)
+		}
+		if _, exists := seenSpeakerIDs[voice.SpeakerID]; exists {
+			return fmt.Errorf("duplicate speaker_id %d", voice.SpeakerID)
+		}
+		seenVoiceIDs[voice.ID] = struct{}{}
+		seenSpeakerIDs[voice.SpeakerID] = struct{}{}
+	}
 	if m.Defaults == nil {
 		return errors.New("defaults is required and must be an object")
 	}
@@ -345,6 +376,7 @@ func (m Manifest) Clone() Manifest {
 	if clone.Capabilities.Languages == nil {
 		clone.Capabilities.Languages = []string{}
 	}
+	clone.Capabilities.Voices = slices.Clone(m.Capabilities.Voices)
 	clone.Defaults = cloneRawMap(m.Defaults)
 	if clone.Defaults == nil {
 		clone.Defaults = map[string]json.RawMessage{}

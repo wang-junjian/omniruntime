@@ -252,6 +252,44 @@ func TestLoadDirRejectsUnsafeModelID(t *testing.T) {
 	}
 }
 
+func TestLoadDirValidatesTTSVoicesAndClone(t *testing.T) {
+	content := strings.Replace(validManifest("tts-model"), `"capability": "asr"`, `"capability": "tts"`, 1)
+	content = strings.Replace(content, `"voice_clone": false`, `"voice_clone": false, "voices": [{"id":"default","speaker_id":0}]`, 1)
+	dir := t.TempDir()
+	writeManifest(t, dir, "model.json", content)
+	got, err := manifest.LoadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got[0].Capabilities.Voices) != 1 || got[0].Capabilities.Voices[0].SpeakerID != 0 {
+		t.Fatalf("voices = %+v", got[0].Capabilities.Voices)
+	}
+	clone := got[0].Clone()
+	clone.Capabilities.Voices[0].ID = "changed"
+	if got[0].Capabilities.Voices[0].ID != "default" {
+		t.Fatal("Clone did not isolate voices")
+	}
+}
+
+func TestLoadDirRejectsInvalidTTSVoiceMappings(t *testing.T) {
+	base := strings.Replace(validManifest("tts-model"), `"capability": "asr"`, `"capability": "tts"`, 1)
+	for name, voices := range map[string]string{
+		"missing":           ``,
+		"duplicate ID":      `, "voices": [{"id":"default","speaker_id":0},{"id":"default","speaker_id":1}]`,
+		"duplicate speaker": `, "voices": [{"id":"a","speaker_id":0},{"id":"b","speaker_id":0}]`,
+		"negative speaker":  `, "voices": [{"id":"default","speaker_id":-1}]`,
+		"blank ID":          `, "voices": [{"id":" ","speaker_id":0}]`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeManifest(t, dir, "model.json", strings.Replace(base, `"voice_clone": false`, `"voice_clone": false`+voices, 1))
+			if _, err := manifest.LoadDir(dir); err == nil {
+				t.Fatal("LoadDir() succeeded, want voice validation error")
+			}
+		})
+	}
+}
+
 func writeManifest(t *testing.T, dir, name, content string) string {
 	t.Helper()
 	filename := filepath.Join(dir, name)

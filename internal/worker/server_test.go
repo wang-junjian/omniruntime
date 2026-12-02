@@ -31,6 +31,7 @@ type testEngine struct {
 
 func (e *testEngine) Implementation() string { return "fixture-only" }
 func (e *testEngine) Version() string        { return "test" }
+func (e *testEngine) Capabilities() []string { return []string{"asr", "tts"} }
 func (e *testEngine) Load(_ context.Context, request LoadRequest) (LoadResult, error) {
 	return LoadResult{InstanceID: request.InstanceID, WorkerVersion: "test", MaxConcurrency: 1}, nil
 }

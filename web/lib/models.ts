@@ -27,6 +27,7 @@ export interface Manifest {
     streaming: boolean;
     languages: string[];
     voice_clone: boolean;
+    voices?: { id: string; speaker_id: number }[];
   };
   defaults: Record<string, JsonValue>;
   runtime_options_schema: Record<
@@ -103,13 +104,31 @@ function isSource(value: unknown): value is Manifest["source"] {
 }
 
 function isCapabilities(value: unknown): value is Manifest["capabilities"] {
+  if (
+    !isRecord(value) ||
+    typeof value.streaming !== "boolean" ||
+    !Array.isArray(value.languages) ||
+    !value.languages.every((language) => typeof language === "string" && language.length > 0) ||
+    new Set(value.languages).size !== value.languages.length ||
+    typeof value.voice_clone !== "boolean"
+  ) {
+    return false;
+  }
+  if (value.voices === undefined) return true;
+  if (!Array.isArray(value.voices)) return false;
+  const voices = value.voices;
   return (
-    isRecord(value) &&
-    typeof value.streaming === "boolean" &&
-    Array.isArray(value.languages) &&
-    value.languages.every((language) => typeof language === "string" && language.length > 0) &&
-    new Set(value.languages).size === value.languages.length &&
-    typeof value.voice_clone === "boolean"
+    voices.every(
+      (voice) =>
+        isRecord(voice) &&
+        typeof voice.id === "string" &&
+        voice.id.trim().length > 0 &&
+        typeof voice.speaker_id === "number" &&
+        Number.isSafeInteger(voice.speaker_id) &&
+        voice.speaker_id >= 0,
+    ) &&
+    new Set(voices.map((voice) => isRecord(voice) && voice.id)).size === voices.length &&
+    new Set(voices.map((voice) => isRecord(voice) && voice.speaker_id)).size === voices.length
   );
 }
 
@@ -179,6 +198,10 @@ function isManifest(value: unknown): value is Manifest {
     !Object.values(value.defaults).every(isJsonValue) ||
     !isRuntimeOptionsSchema(value.runtime_options_schema)
   ) {
+    return false;
+  }
+  const voices = value.capabilities.voices ?? [];
+  if ((value.capability === "tts" && voices.length === 0) || (value.capability !== "tts" && voices.length > 0)) {
     return false;
   }
   if (

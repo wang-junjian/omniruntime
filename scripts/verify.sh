@@ -33,6 +33,7 @@ mkdir -p "$LOG_DIR" "$MODEL_DIR" "$TASK_DIR" "$ARTIFACT_DIR" "$RUNTIME_DIR" "$MA
 : >"$WEB_LOG"
 : >"$UPSTREAM_LOG"
 cp "$ROOT_DIR/models/manifests/sensevoice-small-onnx.json" "$MANIFEST_DIR/"
+cp "$ROOT_DIR/models/manifests/kokoro-int8-multi-lang-v1_0-onnx.json" "$MANIFEST_DIR/"
 node "$ROOT_DIR/scripts/upstream-fixture.mjs" --write-manifest "$MANIFEST_DIR"
 
 cleanup() {
@@ -134,6 +135,6 @@ FLOW_PID=$!
 wait "$FLOW_PID"
 FLOW_PID=""
 
-printf '阶段 0/1/2/3 默认验收全部通过。Go=%s Web=http://127.0.0.1:%s Upstream=%s\n' "$GO_URL" "$WEB_PORT" "$UPSTREAM_URL"
-printf '全程使用本地小文件和 fixture worker，没有访问公网、下载真实大模型或运行真实 ASR。\n'
+printf '阶段 0/1/2/3/4 默认验收全部通过。Go=%s Web=http://127.0.0.1:%s Upstream=%s\n' "$GO_URL" "$WEB_PORT" "$UPSTREAM_URL"
+printf '全程使用本地小文件和 fixture worker，没有访问公网或下载真实大模型；真实 ASR/TTS 由独立脚本验收。\n'
 SUCCEEDED=1

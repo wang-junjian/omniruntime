@@ -3,6 +3,8 @@ package wav_test
 import (
 	"bytes"
 	"encoding/binary"
+	"io"
+	"math"
 	"testing"
 
 	"github.com/wang-junjian/omniruntime/internal/wav"
@@ -62,6 +64,42 @@ func TestDecodeRejectsInvalidOrTruncatedAudio(t *testing.T) {
 				t.Fatal("Decode succeeded, want error")
 			}
 		})
+	}
+}
+
+func TestWriteAndInspectPCM16(t *testing.T) {
+	var buffer bytes.Buffer
+	if err := wav.WritePCM16(&buffer, 24000, []float32{-2, -1, 0, 1, 2}); err != nil {
+		t.Fatal(err)
+	}
+	info, err := wav.InspectPCM16(bytes.NewReader(buffer.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.SampleRate != 24000 || info.Samples != 5 || info.DurationMS != 0 {
+		t.Fatalf("info = %+v", info)
+	}
+	data := buffer.Bytes()
+	if got := int16(binary.LittleEndian.Uint16(data[44:46])); got != -32768 {
+		t.Fatalf("first clamped sample = %d", got)
+	}
+	if got := int16(binary.LittleEndian.Uint16(data[len(data)-2:])); got != 32767 {
+		t.Fatalf("last clamped sample = %d", got)
+	}
+	withExtra := withChunkBeforeFmt(buffer.Bytes(), "JUNK", []byte{1, 2, 3})
+	if _, err := wav.InspectPCM16(bytes.NewReader(withExtra)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wav.InspectPCM16(bytes.NewReader(append(buffer.Bytes(), 0))); err == nil {
+		t.Fatal("InspectPCM16 accepted trailing bytes")
+	}
+}
+
+func TestWritePCM16RejectsNonFiniteAndEmptySamples(t *testing.T) {
+	for _, samples := range [][]float32{nil, {float32(math.NaN())}, {float32(math.Inf(1))}} {
+		if err := wav.WritePCM16(io.Discard, 24000, samples); err == nil {
+			t.Fatalf("WritePCM16(%v) succeeded", samples)
+		}
 	}
 }
 

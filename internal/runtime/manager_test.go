@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -286,6 +287,99 @@ func TestLoadRejectsInvalidManifestResourceDefaults(t *testing.T) {
 	}
 }
 
+func TestSynthesizeReturnsVerifiedLeaseAndCleansAfterUnload(t *testing.T) {
+	fixture := newRuntimeFixture(t, Config{})
+	fixture.manifest.Capability = manifest.CapabilityTTS
+	fixture.manifest.Capabilities.Voices = []manifest.Voice{{ID: "default", SpeakerID: 0}}
+	if _, err := fixture.manager.Load(context.Background(), fixture.manifest, worker.LoadOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	instanceID := fixture.manager.View(fixture.manifest.ID).InstanceID
+	first, err := fixture.manager.Synthesize(context.Background(), fixture.manifest.ID, newSpeechRequest(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.InstanceID != instanceID || first.Output.Audio.SampleRate != 24000 || first.Output.Audio.Samples <= 0 {
+		t.Fatalf("speech = %+v audio = %+v", first, first.Output.Audio)
+	}
+	content, err := io.ReadAll(first.Output.File)
+	if err != nil || len(content) != int(first.Output.Ref.SizeBytes) || !bytes.Equal(content[:4], []byte("RIFF")) {
+		t.Fatalf("WAV content length = %d, %v", len(content), err)
+	}
+	if err := fixture.manager.Unload(context.Background(), fixture.manifest.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := first.Output.File.Seek(0, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadAll(first.Output.File); err != nil {
+		t.Fatalf("delivered output did not survive unload: %v", err)
+	}
+	if err := first.Output.Close(); err != nil {
+		t.Fatal(err)
+	}
+	assertOutputEmpty(t, fixture.manager.outputs.Root())
+
+	if _, err := fixture.manager.Load(context.Background(), fixture.manifest, worker.LoadOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	second, err := fixture.manager.Synthesize(context.Background(), fixture.manifest.ID, newSpeechRequest(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.InstanceID == instanceID {
+		t.Fatal("new load unexpectedly reused old instance")
+	}
+	if err := second.Output.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSynthesizeTimeoutDiscardsLateOutputAndReleasesSlot(t *testing.T) {
+	t.Setenv("OMNIRUNTIME_FIXTURE_DELAY_MS", "300")
+	t.Setenv("OMNIRUNTIME_FIXTURE_IGNORE_CANCEL", "1")
+	fixture := newRuntimeFixture(t, Config{InferTimeout: 30 * time.Millisecond})
+	fixture.manifest.Capability = manifest.CapabilityTTS
+	fixture.manifest.Capabilities.Voices = []manifest.Voice{{ID: "default", SpeakerID: 0}}
+	if _, err := fixture.manager.Load(context.Background(), fixture.manifest, worker.LoadOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	request := newSpeechRequest(t)
+	_, err := fixture.manager.Synthesize(context.Background(), fixture.manifest.ID, request)
+	assertTaskCode(t, err, "inference_timeout")
+	instance := currentInstance(t, fixture.manager, fixture.manifest.ID)
+	fixture.manager.mu.Lock()
+	held := instance.Reservations == 1 && len(instance.ExecSem) == 1
+	fixture.manager.mu.Unlock()
+	if !held {
+		t.Fatal("timeout returned after releasing execution resources before RPC convergence")
+	}
+	waitFor(t, time.Second, func() bool {
+		fixture.manager.mu.Lock()
+		defer fixture.manager.mu.Unlock()
+		return instance.Reservations == 0 && len(instance.ExecSem) == 0
+	})
+	assertOutputEmpty(t, fixture.manager.outputs.Root())
+}
+
+func TestSynthesizeRejectsInvalidOutputAndVoice(t *testing.T) {
+	t.Setenv("OMNIRUNTIME_FIXTURE_OUTPUT_INVALID_WAV", "1")
+	fixture := newRuntimeFixture(t, Config{})
+	fixture.manifest.Capability = manifest.CapabilityTTS
+	fixture.manifest.Capabilities.Voices = []manifest.Voice{{ID: "default", SpeakerID: 0}}
+	if _, err := fixture.manager.Load(context.Background(), fixture.manifest, worker.LoadOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	request := newSpeechRequest(t)
+	request.Voice = "unknown"
+	_, err := fixture.manager.Synthesize(context.Background(), fixture.manifest.ID, request)
+	assertTaskCode(t, err, "capability_unsupported")
+
+	_, err = fixture.manager.Synthesize(context.Background(), fixture.manifest.ID, newSpeechRequest(t))
+	assertTaskCode(t, err, "unsupported_audio_format")
+	assertOutputEmpty(t, fixture.manager.outputs.Root())
+}
+
 func newRuntimeFixture(t *testing.T, override Config) runtimeFixture {
 	t.Helper()
 	artifacts, err := artifact.NewStore(t.TempDir())
@@ -331,6 +425,18 @@ func newRuntimeFixture(t *testing.T, override Config) runtimeFixture {
 			ID: "fixture-model", Capability: manifest.CapabilityASR, Runtime: manifest.RuntimeONNX,
 			Implementation: "fixture-only", Layout: "generic", Defaults: map[string]json.RawMessage{},
 		},
+	}
+}
+
+func newSpeechRequest(t *testing.T) SpeechRequest {
+	t.Helper()
+	id, err := artifact.NewRequestID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return SpeechRequest{
+		RequestID: id, Input: "你好，OmniRuntime。", Voice: "default",
+		ResponseFormat: "wav", Speed: 1, RuntimeOptions: json.RawMessage("{}"),
 	}
 }
 
@@ -405,6 +511,17 @@ func waitFor(t *testing.T, timeout time.Duration, condition func() bool) {
 	}
 	if !condition() {
 		t.Fatal("condition was not met before timeout")
+	}
+}
+
+func assertOutputEmpty(t *testing.T, root string) {
+	t.Helper()
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("output entries remain: %+v", entries)
 	}
 }
 

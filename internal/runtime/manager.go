@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"os"
 	"os/exec"
@@ -69,6 +70,7 @@ type Config struct {
 type Manager struct {
 	config    Config
 	artifacts *artifact.Store
+	outputs   *artifact.OutputStore
 
 	mu        sync.Mutex
 	instances map[string]*Instance
@@ -82,6 +84,9 @@ type Instance struct {
 	ModelID        string
 	ID             string
 	State          Status
+	Capability     manifest.Capability
+	Voices         map[string]int32
+	SampleRate     int
 	Process        *exec.Cmd
 	Stdin          io.WriteCloser
 	Listener       net.Listener
@@ -117,6 +122,26 @@ type TranscriptionResult struct {
 	InferenceMS    int64
 }
 
+// SpeechRequest is one validated non-streaming TTS request.
+type SpeechRequest struct {
+	RequestID      string
+	Input          string
+	Voice          string
+	ResponseFormat string
+	Speed          float64
+	RuntimeOptions json.RawMessage
+}
+
+// SpeechResult transfers a verified output lease to the HTTP handler.
+type SpeechResult struct {
+	RequestID      string
+	InstanceID     string
+	Implementation string
+	Output         *artifact.Output
+	QueueMS        int64
+	InferenceMS    int64
+}
+
 // NewManager creates an empty runtime registry.
 func NewManager(config Config, artifacts *artifact.Store) (*Manager, error) {
 	if artifacts == nil {
@@ -146,9 +171,17 @@ func NewManager(config Config, artifacts *artifact.Store) (*Manager, error) {
 	if err := os.MkdirAll(config.RuntimeDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create runtime directory: %w", err)
 	}
+	outputs, err := artifact.NewOutputStore(filepath.Join(config.RuntimeDir, "output"))
+	if err != nil {
+		return nil, err
+	}
+	if err := outputs.Cleanup(); err != nil {
+		return nil, err
+	}
 	return &Manager{
 		config:    config,
 		artifacts: artifacts,
+		outputs:   outputs,
 		instances: make(map[string]*Instance),
 		subs:      make(map[uint64]chan Event),
 	}, nil
@@ -188,15 +221,20 @@ func (m *Manager) Load(ctx context.Context, model manifest.Manifest, options wor
 	idle := make(chan struct{})
 	close(idle)
 	instance := &Instance{
-		ModelID:   model.ID,
-		ID:        instanceID,
-		State:     StatusLoading,
-		Listener:  listener,
-		Options:   options,
-		Resources: resources,
-		ExecSem:   make(chan struct{}, m.config.MaxConcurrency),
-		Idle:      idle,
-		WaitDone:  make(chan struct{}),
+		ModelID:    model.ID,
+		ID:         instanceID,
+		State:      StatusLoading,
+		Capability: model.Capability,
+		Voices:     make(map[string]int32, len(model.Capabilities.Voices)),
+		Listener:   listener,
+		Options:    options,
+		Resources:  resources,
+		ExecSem:    make(chan struct{}, m.config.MaxConcurrency),
+		Idle:       idle,
+		WaitDone:   make(chan struct{}),
+	}
+	for _, voice := range model.Capabilities.Voices {
+		instance.Voices[voice.ID] = voice.SpeakerID
 	}
 
 	m.mu.Lock()
@@ -210,7 +248,7 @@ func (m *Manager) Load(ctx context.Context, model manifest.Manifest, options wor
 
 	loadCtx, cancel := context.WithTimeout(ctx, m.config.LoadTimeout)
 	defer cancel()
-	if err := m.waitReady(loadCtx, instance, model.Implementation); err != nil {
+	if err := m.waitReady(loadCtx, instance, model); err != nil {
 		cause := &task.Error{Code: "worker_not_ready", Message: "worker 启动后未就绪", ModelID: model.ID}
 		if errors.Is(err, context.Canceled) {
 			cause = &task.Error{Code: "cancelled", Message: "加载已取消", ModelID: model.ID}
@@ -244,9 +282,23 @@ func (m *Manager) Load(ctx context.Context, model manifest.Manifest, options wor
 	if result.InstanceID != instanceID {
 		return View{}, m.failLoad(instance, &task.Error{Code: "worker_not_ready", Message: "worker 返回了不同的实例 ID", ModelID: model.ID})
 	}
+	if len(result.Capabilities) != 1 || result.Capabilities[0] != string(model.Capability) {
+		return View{}, m.failLoad(instance, &task.Error{Code: "worker_not_ready", Message: "worker load capability 与 manifest 不匹配", ModelID: model.ID})
+	}
+	if model.Capability == manifest.CapabilityTTS {
+		if result.SampleRate <= 0 {
+			return View{}, m.failLoad(instance, &task.Error{Code: "worker_not_ready", Message: "TTS worker 未报告有效采样率", ModelID: model.ID})
+		}
+		for _, voice := range model.Capabilities.Voices {
+			if int(voice.SpeakerID) >= result.NumSpeakers {
+				return View{}, m.failLoad(instance, &task.Error{Code: "worker_not_ready", Message: "TTS worker speaker 数不覆盖 manifest voices", ModelID: model.ID})
+			}
+		}
+	}
 
 	m.mu.Lock()
 	instance.State = StatusReady
+	instance.SampleRate = result.SampleRate
 	instance.WorkerVersion = result.WorkerVersion
 	instance.LoadDuration = time.Since(start)
 	instance.LastError = nil
@@ -257,22 +309,133 @@ func (m *Manager) Load(ctx context.Context, model manifest.Manifest, options wor
 	return m.View(model.ID), nil
 }
 
-// Transcribe owns the reservation, execution slot, RPC convergence, and input cleanup.
+// Transcribe builds an ASR request; runInference owns queueing, RPC convergence, and input cleanup.
 func (m *Manager) Transcribe(ctx context.Context, modelID string, request TranscriptionRequest) (TranscriptionResult, error) {
-	if err := validateRuntimeOptions(request.RuntimeOptions, modelID); err != nil {
-		m.removeArtifact(request.Input.RequestID)
+	completed, err := m.runInference(ctx, modelID, worker.InferRequest{
+		Envelope: worker.Envelope{
+			ProtocolVersion: worker.ProtocolVersion,
+			RequestID:       request.Input.RequestID,
+			IdempotencyKey:  request.Input.RequestID,
+		},
+		Capability: manifest.CapabilityASR,
+		Input: worker.InferenceInput{Artifacts: []worker.ArtifactRef{{
+			Root: worker.ArtifactInput, Path: request.Input.Path, MIMEType: "audio/wav",
+			SizeBytes: request.Input.SizeBytes, SHA256: request.Input.SHA256,
+		}}},
+		StandardOptions: worker.StandardOptions{ResponseFormat: request.ResponseFormat, Language: request.Language},
+		RuntimeOptions:  request.RuntimeOptions,
+	})
+	if err != nil {
 		return TranscriptionResult{}, err
+	}
+	return TranscriptionResult{
+		InstanceID:     completed.instance.ID,
+		Implementation: completed.instance.Implementation,
+		Output:         completed.result.Output,
+		QueueMS:        completed.queueMS,
+		InferenceMS:    completed.result.Metrics.InferenceMS,
+	}, nil
+}
+
+// Synthesize returns a verified WAV lease or abandons and removes the worker output.
+func (m *Manager) Synthesize(ctx context.Context, modelID string, request SpeechRequest) (SpeechResult, error) {
+	if !artifact.ValidRequestID(request.RequestID) || request.ResponseFormat != "wav" ||
+		math.IsNaN(request.Speed) || math.IsInf(request.Speed, 0) || request.Speed < 0.25 || request.Speed > 4 {
+		return SpeechResult{}, &task.Error{Code: "invalid_request", Message: "TTS 请求参数无效", ModelID: modelID}
+	}
+	speed := request.Speed
+	completed, err := m.runInference(ctx, modelID, worker.InferRequest{
+		Envelope: worker.Envelope{
+			ProtocolVersion: worker.ProtocolVersion,
+			RequestID:       request.RequestID,
+			IdempotencyKey:  request.RequestID,
+		},
+		Capability:      manifest.CapabilityTTS,
+		Input:           worker.InferenceInput{Text: request.Input},
+		StandardOptions: worker.StandardOptions{ResponseFormat: request.ResponseFormat, Voice: request.Voice, Speed: &speed},
+		RuntimeOptions:  request.RuntimeOptions,
+	})
+	if err != nil {
+		return SpeechResult{}, err
+	}
+	if completed.delivery == nil {
+		m.discardOutput(completed.instance.ID, worker.InferRequest{Capability: manifest.CapabilityTTS, Envelope: worker.Envelope{RequestID: request.RequestID}})
+		return SpeechResult{}, &task.Error{Code: "internal_error", Message: "TTS 输出所有权未建立", ModelID: modelID}
+	}
+	if len(completed.result.Output.Artifacts) != 1 {
+		completed.delivery.abandon()
+		return SpeechResult{}, &task.Error{Code: "inference_failed", Message: "TTS worker 必须返回恰好一个输出 artifact", ModelID: modelID}
+	}
+	artifactRef := completed.result.Output.Artifacts[0]
+	if artifactRef.Root != worker.ArtifactOutput {
+		completed.delivery.abandon()
+		return SpeechResult{}, &task.Error{Code: "unauthorized_path", Message: "TTS 输出必须使用 output root", ModelID: modelID}
+	}
+	output, err := m.outputs.Open(artifact.OutputRef{
+		InstanceID: completed.instance.ID, RequestID: request.RequestID, Path: artifactRef.Path,
+		MIMEType: artifactRef.MIMEType, SizeBytes: artifactRef.SizeBytes, SHA256: artifactRef.SHA256,
+	})
+	if err != nil {
+		completed.delivery.abandon()
+		return SpeechResult{}, mapArtifactError(err, modelID)
+	}
+	if output.Audio.SampleRate != completed.instance.SampleRate {
+		_ = output.Close()
+		completed.delivery.abandon()
+		return SpeechResult{}, &task.Error{Code: "inference_failed", Message: "TTS 输出采样率与 load 结果不一致", ModelID: modelID}
+	}
+	completed.delivery.accept()
+	return SpeechResult{
+		RequestID: request.RequestID, InstanceID: completed.instance.ID,
+		Implementation: completed.instance.Implementation, Output: output,
+		QueueMS: completed.queueMS, InferenceMS: completed.result.Metrics.InferenceMS,
+	}, nil
+}
+
+type inferenceOutcome struct {
+	result worker.InferenceResult
+	err    error
+}
+
+type inferenceCompletion struct {
+	result   worker.InferenceResult
+	instance *Instance
+	queueMS  int64
+	delivery *outputDelivery
+}
+
+type outputDelivery struct {
+	once    sync.Once
+	cleanup func()
+}
+
+func (d *outputDelivery) accept() {
+	d.once.Do(func() {})
+}
+
+func (d *outputDelivery) abandon() {
+	d.once.Do(d.cleanup)
+}
+
+func (m *Manager) runInference(ctx context.Context, modelID string, request worker.InferRequest) (inferenceCompletion, error) {
+	if err := validateRuntimeOptions(request.RuntimeOptions, modelID); err != nil {
+		m.cleanupQueuedRequest(request)
+		return inferenceCompletion{}, err
 	}
 	queueStarted := time.Now()
-	instance, err := m.reserve(modelID, request.Language)
+	instance, err := m.reserve(modelID, request.Capability, request.StandardOptions.Language, request.StandardOptions.Voice)
 	if err != nil {
-		m.removeArtifact(request.Input.RequestID)
-		return TranscriptionResult{}, err
+		m.cleanupQueuedRequest(request)
+		return inferenceCompletion{}, err
 	}
-	releaseReservation := true
+	request.InstanceID = instance.ID
+	request.Deadlines = worker.Deadlines{
+		QueueTimeoutMS: m.config.QueueTimeout.Milliseconds(), InferenceTimeoutMS: m.config.InferTimeout.Milliseconds(),
+	}
+	rpcStarted := false
 	defer func() {
-		if releaseReservation {
-			m.removeArtifact(request.Input.RequestID)
+		if !rpcStarted {
+			m.cleanupQueuedRequest(request)
 			m.releaseReservation(instance)
 		}
 	}()
@@ -282,48 +445,23 @@ func (m *Manager) Transcribe(ctx context.Context, modelID string, request Transc
 	select {
 	case instance.ExecSem <- struct{}{}:
 	case <-queueTimer.C:
-		return TranscriptionResult{}, &task.Error{Code: "queue_timeout", Message: "推理排队超时", ModelID: modelID}
+		return inferenceCompletion{}, &task.Error{Code: "queue_timeout", Message: "推理排队超时", ModelID: modelID}
 	case <-ctx.Done():
-		return TranscriptionResult{}, contextError(ctx, "queue_timeout", "推理排队超时", modelID)
+		return inferenceCompletion{}, contextError(ctx, "queue_timeout", "推理排队超时", modelID)
 	case <-instance.WaitDone:
-		return TranscriptionResult{}, m.workerCrashedError(instance)
+		return inferenceCompletion{}, m.workerCrashedError(instance)
 	}
 	queueMS := time.Since(queueStarted).Milliseconds()
-	releaseReservation = false
-
-	inferRequest := worker.InferRequest{
-		Envelope: worker.Envelope{
-			ProtocolVersion: worker.ProtocolVersion,
-			RequestID:       request.Input.RequestID,
-			InstanceID:      instance.ID,
-			IdempotencyKey:  request.Input.RequestID,
-		},
-		Capability: "asr",
-		Input: worker.InferenceInput{Artifacts: []worker.ArtifactRef{{
-			Root:      worker.ArtifactInput,
-			Path:      request.Input.Path,
-			MIMEType:  "audio/wav",
-			SizeBytes: request.Input.SizeBytes,
-			SHA256:    request.Input.SHA256,
-		}}},
-		StandardOptions: worker.StandardOptions{ResponseFormat: request.ResponseFormat, Language: request.Language},
-		RuntimeOptions:  request.RuntimeOptions,
-		Deadlines: worker.Deadlines{
-			QueueTimeoutMS:     m.config.QueueTimeout.Milliseconds(),
-			InferenceTimeoutMS: m.config.InferTimeout.Milliseconds(),
-		},
-	}
-	type outcome struct {
-		result worker.InferenceResult
-		err    error
-	}
-	rpcDone := make(chan outcome, 1)
+	rpcStarted = true
+	rpcDone := make(chan inferenceOutcome, 1)
 	go func() {
-		result, rpcErr := instance.Client.Infer(context.Background(), inferRequest)
+		result, rpcErr := instance.Client.Infer(context.Background(), request)
 		<-instance.ExecSem
-		m.removeArtifact(request.Input.RequestID)
+		if request.Capability == manifest.CapabilityASR {
+			m.removeArtifact(request.RequestID)
+		}
 		m.releaseReservation(instance)
-		rpcDone <- outcome{result: result, err: rpcErr}
+		rpcDone <- inferenceOutcome{result: result, err: rpcErr}
 	}()
 
 	inferenceTimer := time.NewTimer(m.config.InferTimeout)
@@ -333,31 +471,63 @@ func (m *Manager) Transcribe(ctx context.Context, modelID string, request Transc
 		select {
 		case completed := <-rpcDone:
 			if ctx.Err() != nil {
-				return TranscriptionResult{}, contextError(ctx, "inference_timeout", "推理执行超时", modelID)
+				m.discardOutput(instance.ID, request)
+				return inferenceCompletion{}, contextError(ctx, "inference_timeout", "推理执行超时", modelID)
 			}
 			if !time.Now().Before(deadline) {
-				return TranscriptionResult{}, &task.Error{Code: "inference_timeout", Message: "推理执行超时", ModelID: modelID}
+				m.discardOutput(instance.ID, request)
+				return inferenceCompletion{}, &task.Error{Code: "inference_timeout", Message: "推理执行超时", ModelID: modelID}
 			}
 			if completed.err != nil {
-				return TranscriptionResult{}, m.mapInferenceError(instance, completed.err)
+				m.discardOutput(instance.ID, request)
+				return inferenceCompletion{}, m.mapInferenceError(instance, completed.err)
 			}
-			return TranscriptionResult{
-				InstanceID:     instance.ID,
-				Implementation: instance.Implementation,
-				Output:         completed.result.Output,
-				QueueMS:        queueMS,
-				InferenceMS:    completed.result.Metrics.InferenceMS,
-			}, nil
+			completion := inferenceCompletion{result: completed.result, instance: instance, queueMS: queueMS}
+			if request.Capability == manifest.CapabilityTTS {
+				completion.delivery = &outputDelivery{cleanup: func() { m.discardOutput(instance.ID, request) }}
+			}
+			return completion, nil
 		case <-inferenceTimer.C:
-			m.cancelInference(instance, request.Input.RequestID)
-			return TranscriptionResult{}, &task.Error{Code: "inference_timeout", Message: "推理执行超时", ModelID: modelID}
+			m.cancelInference(instance, request.RequestID)
+			go m.discardLateOutput(instance.ID, request, rpcDone)
+			return inferenceCompletion{}, &task.Error{Code: "inference_timeout", Message: "推理执行超时", ModelID: modelID}
 		case <-ctx.Done():
-			m.cancelInference(instance, request.Input.RequestID)
-			return TranscriptionResult{}, contextError(ctx, "inference_timeout", "推理执行超时", modelID)
+			m.cancelInference(instance, request.RequestID)
+			go m.discardLateOutput(instance.ID, request, rpcDone)
+			return inferenceCompletion{}, contextError(ctx, "inference_timeout", "推理执行超时", modelID)
 		case <-instance.WaitDone:
-			return TranscriptionResult{}, m.workerCrashedError(instance)
+			go m.discardLateOutput(instance.ID, request, rpcDone)
+			return inferenceCompletion{}, m.workerCrashedError(instance)
 		}
 	}
+}
+
+func (m *Manager) cleanupQueuedRequest(request worker.InferRequest) {
+	if request.Capability == manifest.CapabilityASR {
+		m.removeArtifact(request.RequestID)
+	}
+}
+
+func (m *Manager) discardLateOutput(instanceID string, request worker.InferRequest, rpcDone <-chan inferenceOutcome) {
+	<-rpcDone
+	m.discardOutput(instanceID, request)
+}
+
+func (m *Manager) discardOutput(instanceID string, request worker.InferRequest) {
+	if request.Capability != manifest.CapabilityTTS {
+		return
+	}
+	if err := m.outputs.RemoveRequest(instanceID, request.RequestID); err != nil {
+		log.Printf("remove output artifact %s: %v", request.RequestID, err)
+	}
+}
+
+func mapArtifactError(err error, modelID string) error {
+	var artifactErr *artifact.Error
+	if errors.As(err, &artifactErr) {
+		return &task.Error{Code: artifactErr.Code, Message: artifactErr.Message, ModelID: modelID}
+	}
+	return &task.Error{Code: "internal_error", Message: "输出 artifact 校验失败", ModelID: modelID}
 }
 
 // Unload rejects new work, requests cancellation, and confirms process reaping and request cleanup.
@@ -479,7 +649,7 @@ func (m *Manager) Close(_ context.Context) error {
 	return firstErr
 }
 
-func (m *Manager) reserve(modelID, language string) (*Instance, error) {
+func (m *Manager) reserve(modelID string, capability manifest.Capability, language, voice string) (*Instance, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closing {
@@ -489,12 +659,22 @@ func (m *Manager) reserve(modelID, language string) (*Instance, error) {
 	if !ok || instance.State != StatusReady {
 		return nil, &task.Error{Code: "model_not_loaded", Message: "模型实例未就绪", ModelID: modelID}
 	}
-	hint := instance.Options.LanguageHint
-	if hint == "" {
-		hint = "auto"
+	if instance.Capability != capability {
+		return nil, &task.Error{Code: "capability_unsupported", Message: "请求 capability 与已加载模型不一致", ModelID: modelID}
 	}
-	if language != "" && (hint == "auto" && language != "auto" || hint != "auto" && language != hint) {
-		return nil, &task.Error{Code: "capability_unsupported", Message: "请求 language 必须与加载时的 language_hint 一致", ModelID: modelID}
+	switch capability {
+	case manifest.CapabilityASR:
+		hint := instance.Options.LanguageHint
+		if hint == "" {
+			hint = "auto"
+		}
+		if language != "" && (hint == "auto" && language != "auto" || hint != "auto" && language != hint) {
+			return nil, &task.Error{Code: "capability_unsupported", Message: "请求 language 必须与加载时的 language_hint 一致", ModelID: modelID}
+		}
+	case manifest.CapabilityTTS:
+		if _, ok := instance.Voices[voice]; !ok {
+			return nil, &task.Error{Code: "capability_unsupported", Message: "请求 voice 不在 manifest voices 中", ModelID: modelID}
+		}
 	}
 	if instance.Reservations >= m.config.MaxConcurrency+m.config.QueueCapacity {
 		return nil, &task.Error{Code: "queue_full", Message: "推理队列已满", ModelID: modelID}
@@ -565,7 +745,7 @@ func resourcesFor(model manifest.Manifest, maxConcurrency int) (worker.Resources
 	}
 	if raw, ok := model.Defaults["provider"]; ok {
 		if err := json.Unmarshal(raw, &resources.Provider); err != nil || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) || resources.Provider != "cpu" {
-			return worker.Resources{}, &task.Error{Code: "capability_unsupported", Message: "阶段 3 只支持 CPU provider", ModelID: model.ID}
+			return worker.Resources{}, &task.Error{Code: "capability_unsupported", Message: "当前只支持 CPU provider", ModelID: model.ID}
 		}
 	}
 	return resources, nil
@@ -651,7 +831,7 @@ func (m *Manager) startProcess(instance *Instance, executable string) error {
 	return nil
 }
 
-func (m *Manager) waitReady(ctx context.Context, instance *Instance, implementation string) error {
+func (m *Manager) waitReady(ctx context.Context, instance *Instance, model manifest.Manifest) error {
 	ticker := time.NewTicker(m.config.HealthInterval)
 	defer ticker.Stop()
 	for {
@@ -659,10 +839,10 @@ func (m *Manager) waitReady(ctx context.Context, instance *Instance, implementat
 		health, err := instance.Client.Health(healthCtx)
 		cancel()
 		if err == nil && health.ProtocolVersion == worker.ProtocolVersion && health.Status == "ready" &&
-			slices.Contains(health.Capabilities, "asr") && slices.Contains(health.Runtimes, "onnx") &&
-			slices.Contains(health.Implementations, implementation) && health.QueueCapacity == 0 {
+			slices.Contains(health.Capabilities, string(model.Capability)) && slices.Contains(health.Runtimes, "onnx") &&
+			slices.Contains(health.Implementations, model.Implementation) && health.QueueCapacity == 0 {
 			m.mu.Lock()
-			instance.Implementation = implementation
+			instance.Implementation = model.Implementation
 			m.mu.Unlock()
 			return nil
 		}

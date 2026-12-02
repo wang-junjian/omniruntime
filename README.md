@@ -1,10 +1,10 @@
 # OmniRuntime
 
-OmniRuntime 是本机 AI 模型运行时。当前实现阶段 0 契约、阶段 1 基础骨架、阶段 2 模型管理和阶段 3 第一个真实推理闭环。
+OmniRuntime 是本机 AI 模型运行时。当前实现阶段 0 契约、阶段 1 基础骨架、阶段 2 模型管理、阶段 3 真实 ASR 闭环和阶段 4 Kokoro TTS。
 
-服务可以读取真实 manifest，校验文件大小和 SHA-256，从 Hugging Face 或 ModelScope 下载固定 revision 文件，管理异步下载/加载/卸载/删除任务，并通过 SSE 发布进度。已加载的 ONNX ASR 模型通过独立 Go+cgo worker 调用 sherpa-onnx C API，支持 `POST /v1/audio/transcriptions` 和 Playground WAV 上传。
+服务可以读取真实 manifest，校验文件大小和 SHA-256，从 Hugging Face 或 ModelScope 下载固定 revision 文件，管理异步下载/加载/卸载/删除任务，并通过 SSE 发布进度。已加载的 ONNX ASR/TTS 模型通过独立 Go+cgo worker 调用 sherpa-onnx C API，支持 `POST /v1/audio/transcriptions`、`POST /v1/audio/speech` 和带 WAV 上传/播放的 Playground。
 
-未配置真实 worker 时模型管理仍可用，load 返回 `worker_unavailable`。fixture worker 仅用于离线验收，返回带 `FIXTURE` 的确定性文本。
+未配置真实 worker 时模型管理仍可用，load 返回 `worker_unavailable`。fixture worker 仅用于离线验收，返回带 `FIXTURE` 的确定性文本或带 fixture-only 标识的确定性测试 WAV。
 
 ## 目录
 
@@ -17,8 +17,8 @@ internal/download     真实 HTTP 下载和校验发布
 internal/control      模型与任务控制服务
 internal/runtime      常驻 worker、推理队列和进程生命周期
 internal/worker       worker HTTP 协议、client 和服务器
-internal/artifact     UUID 输入 artifact 和完整性校验
-internal/wav          严格 PCM WAV 解码
+internal/artifact     UUID 输入/输出 artifact、完整性校验和输出租约
+internal/wav          严格 PCM WAV 解码、流式检查和 writer
 internal/httpapi      REST 和 SSE 路由
 models/manifests      模型 manifest
 docs                  设计、worker 协议和 OpenAPI
@@ -90,7 +90,7 @@ OMNIRUNTIME_API_URL=http://127.0.0.1:8080 pnpm dev
 
 - **我的模型**创建下载、加载、卸载和删除任务，显示活动任务进度、文件校验、运行状态和真实错误。
 - **任务**列出持久化任务，支持取消 queued 或 running 任务。
-- **Playground**向已加载 ASR 实例上传 16 kHz 单声道 16-bit PCM WAV，显示真实文本、音频时长、queue/inference/total ms 和实现名称。
+- **Playground**的 ASR 区域向已加载实例上传 16 kHz 单声道 16-bit PCM WAV，显示文本和实测耗时。独立 TTS 区域读取 manifest voices，提交最多 4096 code point 的文本和 0.25 至 4 的 speed，播放 WAV 并显示 output audio、queue、inference、total、实现和实例。
 - 下载源缺省时选择唯一可用源。两个源都存在时使用 Hugging Face。
 - 删除前需要确认。已加载模型会先安全卸载。声明文件和该模型 partial 目录会删除，未知文件保留。
 
@@ -145,6 +145,21 @@ curl -i -X POST http://127.0.0.1:8080/v1/audio/transcriptions \
 
 `verbose_json` 返回真实实例 ID、实现名称、音频时长和 queue、inference、total 耗时。`language` 只接受与 load 配置一致的值。推理 `runtime_options` 只接受缺省、null 或空对象。重复、未知和未实现的 multipart 字段会返回错误。
 
+加载 Kokoro 后合成 WAV。
+
+```sh
+curl -i -X POST http://127.0.0.1:8080/api/models/kokoro-int8-multi-lang-v1_0-onnx/load \
+  -H 'Content-Type: application/json' \
+  --data '{}'
+
+curl -X POST http://127.0.0.1:8080/v1/audio/speech \
+  -H 'Content-Type: application/json' \
+  --data '{"model":"kokoro-int8-multi-lang-v1_0-onnx","input":"Hello from OmniRuntime. 你好，世界。","voice":"default","response_format":"wav","speed":1}' \
+  --output speech.wav
+```
+
+speech 请求严格拒绝重复键、未知字段和尾随 JSON。input 必须非空白、无 NUL 且不超过 4096 个 Unicode code point。voice 当前只接受 manifest 声明的 `default`。speed 缺省为 1，显式 null 无效。成功响应是 `audio/wav`，指标、实现和 SHA-256 位于 `X-OmniRuntime-*` 响应头。输出文件在响应结束或写失败后清理，不把 WAV 全量读入主服务内存。
+
 卸载模型。
 
 ```sh
@@ -162,7 +177,7 @@ curl -N http://127.0.0.1:8080/api/events
 以下路径仍为 planned，不会返回成功。
 
 - `GET /api/models/search`
-- OpenAI 聊天、TTS 和自定义音频流
+- OpenAI 聊天和自定义音频流
 
 完整契约见 `docs/api/openapi.yaml`。
 
@@ -188,12 +203,13 @@ scripts/verify.sh
 
 默认验收不访问公网，也不下载真实大模型。它执行 gofmt 检查、`go test ./...`、`go vet ./...`、Go 与 fixture worker 构建、`pnpm lint`、`pnpm build` 和 OpenAPI YAML 引用检查。
 
-Go 行为测试覆盖以下阶段 3 边界。
+Go 行为测试覆盖以下阶段 3/4 边界。
 
-- queue full、queue timeout 和 inference timeout 后的执行槽与 artifact 清理时机。
+- queue full、queue timeout 和 inference timeout 后的执行槽、输入和迟到输出清理时机。
 - worker crash、load 失败与取消后的 reap，以及调用方已取消的 unload 仍完成进程和请求清理。
-- multipart 重复、未知、未实现和超限字段，以及 per-request runtime_options。
+- multipart 重复、未知、未实现和超限字段，以及 speech 重复键、未知字段、文本、voice、speed、response_format 和 runtime_options。
 - UUID artifact 目录、SHA-256、worker 协议关联和严格 WAV chunk 解析。
+- TTS 损坏输出拒绝、输出采样率与 load 一致性、成功租约跨 unload、响应提前 EOF 和幂等清理。
 
 脚本随后启动 Node 内置 HTTP 本地上游、真实 Go、fixture worker 和 standalone 服务。集成测试覆盖以下行为。
 
@@ -202,7 +218,8 @@ Go 行为测试覆盖以下阶段 3 边界。
 - 下载、进度 SSE、REST 查询、取消后重试和删除。
 - 进程中断后的 `service_restarted` 与真实文件恢复。
 - fixture 常驻加载、两次同实例转写、真实 implementation 和耗时、非法 WAV、卸载与删除。
-- standalone Playground 和同源 `/v1` multipart 转发。
+- TTS fixture 下载和加载、两次同实例 24 kHz PCM16 WAV、严格 speech 参数错误、响应 SHA/指标和输出清理。
+- standalone Playground、同源 ASR multipart 与 TTS JSON/WAV 转发。
 - 模型页、任务页、同源 API 和 SSE 转发。
 - 404、405、Allow 头和删除时保留未知文件。
 
@@ -253,7 +270,7 @@ scripts/verify-real-download.sh
 
 ## 真实 SenseVoice ONNX ASR 验收
 
-准备官方 sherpa-onnx v2.0.3 包并构建独立 worker。
+准备官方 sherpa-onnx v2.0.3 完整 `osx-arm64-shared` 包并构建独立 worker。fetch 脚本固定完整包 SHA-256 `14afb4ed15dc4f376c69be5a795039824e47f5ffcfc2488556f796ecaf420d07`，build 脚本检查 ASR/TTS 所需符号。no-tts 包的 TTS 导出符号是不可用 stub，不能用于 Kokoro。
 
 ```sh
 scripts/fetch-sherpa-onnx.sh
@@ -282,3 +299,19 @@ scripts/verify-real-onnx-asr.sh
 脚本执行两次同实例推理，断言文本、实现和指标，并在卸载后检查 worker PID 退出、runtime stopped 和 artifact 清理。任何断言或等待超时都会失败。默认验收不会调用此脚本。
 
 2026-12-01 已通过真实 SenseVoice 两次同实例 REST 转写、卸载进程回收和 Chrome Playground 上传。实际音频、文本、耗时、公网下载失败记录和截图见 [阶段 3 验收记录](docs/acceptance/003-onnx-asr.md)。
+
+## 真实 Kokoro ONNX TTS 验收
+
+使用同一个完整 shared 包构建的真实 worker，运行独立脚本。
+
+```sh
+OMNIRUNTIME_REAL_MODEL_DIR=/path/to/models \
+OMNIRUNTIME_REAL_WORKER=/path/to/omniruntime-worker \
+scripts/verify-real-onnx-tts.sh
+```
+
+`OMNIRUNTIME_REAL_MODEL_DIR` 指向包含 `kokoro-int8-multi-lang-v1_0-onnx/` 的模型根目录。省略时脚本通过真实下载任务取得五文件。无论预置或下载，Go 和 worker 都重新校验固定 revision 下五文件的大小和 SHA-256。
+
+可通过 `OMNIRUNTIME_REAL_TTS_TEXT` 修改输入。脚本执行两次同实例合成，要求 WAV 为有效非零单声道 PCM16，记录实际采样率，检查响应 SHA-256、实例、实现和指标，并在卸载后确认 worker PID 退出、runtime stopped、输入和输出目录为空。默认验收不会调用此脚本。
+
+实际命令、运行结果和限制见 [阶段 4 验收记录](docs/acceptance/004-kokoro-tts.md)。
