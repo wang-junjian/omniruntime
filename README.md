@@ -34,13 +34,39 @@ web                   Next.js UI
 - pnpm 10 或更新版本。
 - 默认验收使用 Ruby 标准库解析 YAML。不需要安装 Ruby gem。
 
-## 启动 Go 服务
+## 一条命令启动本地服务
 
-在仓库根目录运行。
+在 macOS arm64 上，从任意当前目录执行仓库内的启动脚本。
+
+```sh
+scripts/run-local.sh
+```
+
+脚本会准备 `third_party/sherpa-onnx/`，构建 `bin/omniruntime-worker` 和 `bin/omniruntime`，安装 Web 依赖并构建 standalone，然后启动 Go 和 Web。首次运行需要从公网下载 sherpa-onnx。启动不会下载或加载模型，只准备真实 ASR/TTS 推理能力。请在 UI 中下载并加载模型。
+
+打开 `http://127.0.0.1:3000`。Go 默认监听 `127.0.0.1:8080`。可通过 `OMNIRUNTIME_GO_PORT` 和 `OMNIRUNTIME_WEB_PORT` 修改端口。脚本会用对应的 `OMNIRUNTIME_API_URL` 构建 Web，因此修改 Go 端口后无需手动修正 rewrites。
+
+```sh
+OMNIRUNTIME_GO_PORT=18080 OMNIRUNTIME_WEB_PORT=13000 scripts/run-local.sh
+```
+
+脚本在前台运行，日志写入 `data/local/go.log` 和 `data/local/web.log`。按 Ctrl-C 停止两个服务。也可以在另一个终端重复执行安全的停止命令。
+
+```sh
+scripts/stop-local.sh
+```
+
+停止脚本只处理 `data/local/web.pid` 和 `data/local/go.pid` 中记录且命令匹配的进程，先停 Web，再等待 Go 回收真实 worker。每个服务有 30 秒优雅停止时间，超时后只升级终止记录的 PID 及其直接子进程。PID 文件缺失、过期或不匹配时只清理文件，不按进程名终止其他服务。
+
+## 手动启动 Go 服务
+
+仅需要模型管理时，在仓库根目录运行。
 
 ```sh
 go run ./cmd/omniruntime
 ```
+
+这种方式不包含真实 worker，load 返回 `worker_unavailable`，不能进行真实 ASR/TTS 推理。需要真实推理时，先执行 `scripts/fetch-sherpa-onnx.sh` 和 `scripts/build-onnx-worker.sh`，再提供 `-worker-binary bin/omniruntime-worker`。
 
 默认配置如下。
 
@@ -61,7 +87,7 @@ go run ./cmd/omniruntime
 | `-huggingface-base-url` | `https://huggingface.co` | Hugging Face base URL |
 | `-modelscope-base-url` | `https://modelscope.cn` | ModelScope base URL |
 
-完整启动示例。
+完整启动示例。真实推理要求先准备 `bin/omniruntime-worker`。
 
 ```sh
 go run ./cmd/omniruntime \
@@ -69,6 +95,9 @@ go run ./cmd/omniruntime \
   -manifest-dir models/manifests \
   -model-dir data/models \
   -task-dir data/tasks \
+  -artifact-dir data/artifacts \
+  -runtime-dir data/runtime \
+  -worker-binary bin/omniruntime-worker \
   -download-workers 1 \
   -task-queue-capacity 8
 ```

@@ -51,6 +51,22 @@
 
 ## 开发命令
 
+在 macOS arm64 上启动完整本地服务。
+
+```sh
+scripts/run-local.sh
+```
+
+脚本可从任意当前目录调用。它准备 `third_party/sherpa-onnx/`，构建 `bin/omniruntime-worker` 和 `bin/omniruntime`，构建 standalone Web，并以前台方式运行 Go 和 Web。`OMNIRUNTIME_GO_PORT` 和 `OMNIRUNTIME_WEB_PORT` 分别设置 Go 和 Web 端口。启动只准备真实推理能力，不自动下载或加载模型。
+
+按 Ctrl-C 停止，或在另一个终端运行。
+
+```sh
+scripts/stop-local.sh
+```
+
+停止脚本必须保持幂等。只允许根据 `data/local/web.pid` 和 `data/local/go.pid` 停止命令身份匹配的仓库内进程，先停 Web，再等待 Go 优雅关闭并回收 worker。禁止按全局进程名终止服务。
+
 在仓库根目录运行默认验收。
 
 ```sh
@@ -71,7 +87,7 @@ go build ./cmd/omniruntime-fixture-worker
 go build ./cmd/omniruntime-worker
 ```
 
-启动 Go 服务。
+仅启动模型管理服务。未传 `-worker-binary` 时 load 返回 `worker_unavailable`。真实 ASR/TTS 需要先准备 `bin/omniruntime-worker`，并传入 `-worker-binary bin/omniruntime-worker`。
 
 ```sh
 go run ./cmd/omniruntime \

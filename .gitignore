@@ -8,6 +8,10 @@ out/
 
 /bin/
 /omniruntime
+/third_party/sherpa-onnx/
 /data/models/
 /data/tasks/
+/data/artifacts/
+/data/runtime/
+/data/local/
 .DS_Store
