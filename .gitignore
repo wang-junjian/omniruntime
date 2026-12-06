@@ -23,3 +23,6 @@ __pycache__/
 .DS_Store
 
 skills/
+.workbuddy/
+docs/model-selection/
+.tmp/
