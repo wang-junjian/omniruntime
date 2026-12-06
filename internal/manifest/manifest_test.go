@@ -290,6 +290,34 @@ func TestLoadDirRejectsInvalidTTSVoiceMappings(t *testing.T) {
 	}
 }
 
+func TestLoadDirValidatesGGUFSingleFileLayout(t *testing.T) {
+	base := validManifest("gguf-model")
+	base = strings.Replace(base, `"capability": "asr"`, `"capability": "llm"`, 1)
+	base = strings.Replace(base, `"runtime": "onnx"`, `"runtime": "gguf"`, 1)
+	base = strings.Replace(base, `"layout": "sherpa-onnx-package"`, `"layout": "gguf-single-file"`, 1)
+	base = strings.Replace(base, `"files": ["model.onnx", "tokens.txt"]`, `"files": ["model.gguf"]`, 1)
+	base = strings.ReplaceAll(base, "model.onnx", "model.gguf")
+	base = strings.Replace(base, `,
+    "tokens.txt": {"size_bytes": 2, "sha256": "`+tokensSHA256+`"}`, "", 1)
+	dir := t.TempDir()
+	writeManifest(t, dir, "model.json", base)
+	if _, err := manifest.LoadDir(dir); err != nil {
+		t.Fatalf("LoadDir() rejected one GGUF file: %v", err)
+	}
+	for name, content := range map[string]string{
+		"multiple files":  strings.Replace(base, `"model.gguf"]`, `"model.gguf", "other.gguf"]`, 1),
+		"wrong extension": strings.Replace(base, `"model.gguf"`, `"model.bin"`, 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeManifest(t, dir, "model.json", content)
+			if _, err := manifest.LoadDir(dir); err == nil {
+				t.Fatal("LoadDir() succeeded, want gguf-single-file layout error")
+			}
+		})
+	}
+}
+
 func writeManifest(t *testing.T, dir, name, content string) string {
 	t.Helper()
 	filename := filepath.Join(dir, name)

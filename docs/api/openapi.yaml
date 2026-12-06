@@ -518,12 +518,14 @@ paths:
     post:
       tags: [openai]
       operationId: createChatCompletion
-      summary: 创建聊天补全
+      summary: 创建流式聊天补全
       description: |
-        后续 OpenAI 兼容 LLM 契约。标准消息和生成参数直接放在请求顶层。
-        领域提示、术语表和其他模型扩展只放在 `runtime_options`。
-        `stream: true` 时响应为 OpenAI 兼容 SSE chunk，最后发送 `data: [DONE]`。
-      x-implementation-status: planned
+        OpenAI 兼容 GGUF LLM 流式聊天。当前只接受 `stream: true` 和 UTF-8 JSON，请求体最大 1 MiB。
+        重复键、未知字段、尾随 JSON、无效 UTF-8、NUL 和显式 null 返回 `invalid_request`。
+        `runtime_options` 只接受缺省、null 或空对象。工具、多模态和其他已知但未实现字段返回 `capability_unsupported`。
+        成功响应按上游顺序发送公开 chunk。首 chunk 的 role 为 assistant，content 为空字符串。
+        成功终态为 finish chunk、唯一 `data: [DONE]` 和 EOF。HTTP 200 后错误只发送一个 ErrorResponse data 帧，不发送 `[DONE]`。
+      x-implementation-status: implemented
       requestBody:
         required: true
         content:
@@ -532,18 +534,41 @@ paths:
               $ref: "#/components/schemas/ChatCompletionRequest"
       responses:
         "200":
-          description: 非流式补全或流式 chunk
+          description: |
+            OpenAI 兼容 SSE chunk。响应头包含 X-OmniRuntime-Request-Id、X-OmniRuntime-Instance-Id、
+            X-OmniRuntime-Queue-Ms 和 X-OmniRuntime-Implementation。每次写出后 Flush，写期限为 10 秒。
+          headers:
+            X-OmniRuntime-Request-Id:
+              schema: { type: string, format: uuid }
+            X-OmniRuntime-Instance-Id:
+              schema: { type: string, format: uuid }
+            X-OmniRuntime-Queue-Ms:
+              schema: { type: integer, minimum: 0 }
+            X-OmniRuntime-Implementation:
+              schema: { type: string, enum: [llama.cpp, fixture-only] }
           content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ChatCompletionResponse"
             text/event-stream:
               schema:
                 type: string
+                example: "data: {\"id\":\"chatcmpl-3e6be04e-b9b0-4c46-a20f-a914edcf533b\",\"object\":\"chat.completion.chunk\",\"created\":1796480416,\"model\":\"qwen2.5-0.5b-instruct-q4_k_m-gguf\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n"
         "400":
           $ref: "#/components/responses/InvalidRequest"
         "404":
           $ref: "#/components/responses/ModelNotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "422":
+          $ref: "#/components/responses/InvalidRequest"
+        "429":
+          $ref: "#/components/responses/QueueFull"
+        "504":
+          description: 推理排队或完整流执行超时
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "503":
           $ref: "#/components/responses/Unavailable"
 components:
@@ -1039,21 +1064,24 @@ components:
           enum: [system, developer, user, assistant]
         content:
           type: string
+          description: 只接受文本。全部消息的 content 不能都为空白。
     ChatCompletionRequest:
       type: object
       additionalProperties: false
-      required: [model, messages]
+      required: [model, messages, stream]
       properties:
         model:
           type: string
+          description: 已注册且已加载的 GGUF LLM manifest ID。
         messages:
           type: array
           minItems: 1
+          maxItems: 64
           items:
             $ref: "#/components/schemas/ChatMessage"
         stream:
-          type: boolean
-          default: false
+          const: true
+          description: 必须显式为 true。缺省或 false 返回 capability_unsupported。
         temperature:
           type: number
           minimum: 0
@@ -1065,53 +1093,63 @@ components:
         max_tokens:
           type: integer
           minimum: 1
+          maximum: 2147483647
         stop:
           oneOf:
             - type: string
+              minLength: 1
             - type: array
+              maxItems: 4
               items:
                 type: string
+                minLength: 1
         runtime_options:
-          type: object
-          description: 由模型 manifest 声明的扩展参数。
-          example:
-            domain_prompt: medical
-            glossary:
-              source: SenseVoice
-              target: SenseVoice
-    ChatChoice:
+          type: [object, "null"]
+          maxProperties: 0
+          description: 当前只接受缺省、null 或空对象。
+    ChatChunkDelta:
       type: object
-      required: [index, message, finish_reason]
+      additionalProperties: false
+      properties:
+        role:
+          type: string
+          enum: [assistant]
+          description: 只在首个公开 chunk 中必需。
+        content:
+          type: string
+          description: 首 chunk 固定为空字符串。内容增量保持上游顺序。
+    ChatChunkChoice:
+      type: object
+      additionalProperties: false
+      required: [index, delta, finish_reason]
       properties:
         index:
-          type: integer
-        message:
-          $ref: "#/components/schemas/ChatMessage"
+          const: 0
+        delta:
+          $ref: "#/components/schemas/ChatChunkDelta"
         finish_reason:
           type: [string, "null"]
-    ChatCompletionResponse:
+          enum: [stop, length, null]
+    ChatCompletionChunk:
       type: object
+      additionalProperties: false
       required: [id, object, created, model, choices]
       properties:
         id:
           type: string
+          pattern: "^chatcmpl-[0-9a-f-]{36}$"
+          description: 主服务生成的公开 ID，不使用上游 ID。
         object:
-          type: string
-          enum: [chat.completion]
+          const: chat.completion.chunk
         created:
           type: integer
+          format: int64
         model:
           type: string
+          description: 公开请求中的 manifest ID。
         choices:
           type: array
+          minItems: 1
+          maxItems: 1
           items:
-            $ref: "#/components/schemas/ChatChoice"
-        usage:
-          type: object
-          properties:
-            prompt_tokens:
-              type: integer
-            completion_tokens:
-              type: integer
-            total_tokens:
-              type: integer
+            $ref: "#/components/schemas/ChatChunkChoice"

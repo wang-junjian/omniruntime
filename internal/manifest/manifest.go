@@ -208,6 +208,9 @@ func (m Manifest) validate() error {
 	if len(m.Files) == 0 {
 		return errors.New("files is required and must not be empty")
 	}
+	if m.Layout == "gguf-single-file" && (len(m.Files) != 1 || path.Ext(m.Files[0]) != ".gguf") {
+		return errors.New("gguf-single-file layout requires exactly one .gguf file")
+	}
 	seenFiles := make(map[string]struct{}, len(m.Files))
 	for _, file := range m.Files {
 		if err := validateFilePath(file); err != nil {

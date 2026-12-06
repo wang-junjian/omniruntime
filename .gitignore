@@ -9,7 +9,9 @@ out/
 /bin/
 /omniruntime
 /third_party/sherpa-onnx/
+/third_party/llama.cpp/
 /data/models/
+/data/real-models/
 /data/tasks/
 /data/artifacts/
 /data/runtime/

@@ -1,6 +1,6 @@
 # OmniRuntime worker 协议 v1
 
-状态：阶段 4 已实现本机 HTTP/1.1 JSON 控制接口、ASR 和非流式 TTS。WebSocket 流接口仍为后续契约。
+状态：阶段 5 已实现本机 HTTP/1.1 JSON 控制接口、ASR、非流式 TTS 和直接监督的 llama-server 流式聊天。worker v1 的 WebSocket 流接口仍为后续契约。
 
 ## 1. 目的与边界
 
@@ -15,7 +15,7 @@
 - 一个 WebSocket 连接只处理一个流式推理请求。
 - 大二进制通过 artifact 文件或 WebSocket 二进制帧传输。
 - JSON base64 不是大二进制的默认传输方式。
-- llama-server 等现有服务通过适配层接入，不修改上游。
+- llama-server 由主服务直接监督，不经过 worker v1 或适配 worker。
 
 ## 2. 标识与版本
 
@@ -540,15 +540,19 @@ WebSocket 使用相同错误码。`error.error` 对象与 HTTP 错误结构一�
 
 诊断记录访问仅限本机授权用户。API 不返回绝对路径、命令行环境变量或完整堆栈。
 
-## 14. llama-server 适配
+## 14. 直接 llama-server 边界
 
-GGUF 实现使用独立适配层连接 llama-server。
+GGUF LLM 不使用本文件定义的 worker v1 DTO。主服务直接拥有 llama-server 进程、上游 UNIX socket 和流式请求。`internal/llama` 只处理上游 HTTP 和 SSE，不拥有实例状态。
 
-- load 映射为启动受监督的 llama-server 子进程，并轮询其 health。
-- infer 映射为上游非流式 chat completions 请求。
-- stream 将上游 SSE 增量转换为 `text_delta`，结束事件转换为 `completed`。
-- cancel 关闭上游请求上下文，并确认不再发布输出。
-- unload 终止子进程并等待资源释放。
-- 适配层负责 ID、超时、credit、错误码和诊断引用转换。
+- load 重新校验唯一 GGUF 文件，启动一个 llama-server，轮询 `/health`，并要求 `/v1/models` 的唯一 ID 等于实例 UUID。
+- 进程使用 `/tmp/omniruntime-<instance-uuid>/s.sock`、`--parallel 1` 和一个私有 `/slots` 端点。不得使用 `--no-slots`。
+- `cmd.Start` 成功后原子写入进程记录，再启动 Wait goroutine。记录写失败必须 kill 并同步 Wait。
+- 主服务重启严格读取进程记录，通过 `ps` 核对 executable、完整参数和唯一实例 alias。身份匹配才 kill 并等待退出；身份不符不得终止进程。
+- `POST /v1/chat/completions` 只支持公开 `stream: true`。主服务把已验证的 runtime 请求转换为独立上游 DTO，不增加内部 NDJSON、内部 SSE 或适配 worker。
+- 上游 SSE parser 校验实例 alias、单个 index 0 choice、首 assistant role、finish 和 `[DONE]` 顺序。首个 role chunk 允许 `content:null`，其他 content null 无效。
+- 主服务固定公开 ID、created 和 model，不转发上游 ID、`system_fingerprint`、timings、usage 或扩展字段。
+- 唯一上游读取 goroutine 拥有执行槽和 reservation。正常 `[DONE]` 前，以及取消、超时和写失败后的后台清理，都必须通过私有 `GET /slots` 确认唯一槽 `is_processing=false`。
+- `/slots` 的 transient 错误不能提前释放租约。进程 WaitDone 是停止轮询并收敛清理的另一最终边界。
+- unload 和 delete 先拒绝新 reservation，再 kill 加 Wait，最后等待实例 Idle。主服务重启从空 runtime map 开始，不自动加载或重放。
 
-上游字段不被直接声明为 OmniRuntime worker 协议。适配层可以驻留在 worker 进程内，不要求修改 llama.cpp 或 llama-server。
+llama-server 的 `/health`、`/v1/models`、`/v1/chat/completions` 和 `/slots` 是私有上游协议，不改变 worker v1 的兼容性。

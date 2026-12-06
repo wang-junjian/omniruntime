@@ -48,6 +48,7 @@ func New(service *control.Service, tasks *task.Manager, rt *runtime.Manager, art
 	h.mux.HandleFunc("/api/events", getOnly(h.events))
 	h.mux.HandleFunc("/v1/audio/transcriptions", postOnly(h.transcribe))
 	h.mux.HandleFunc("/v1/audio/speech", postOnly(h.speech))
+	h.mux.HandleFunc("/v1/chat/completions", postOnly(h.chat))
 	h.mux.HandleFunc("/", h.notFound)
 	return h
 }

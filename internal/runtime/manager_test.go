@@ -21,6 +21,7 @@ import (
 )
 
 var fixtureWorkerBinary string
+var fixtureLlamaBinary string
 
 func TestMain(m *testing.M) {
 	root, err := filepath.Abs("../..")
@@ -38,6 +39,14 @@ func TestMain(m *testing.M) {
 	build.Dir = root
 	if output, err := build.CombinedOutput(); err != nil {
 		fmt.Fprintf(os.Stderr, "build fixture worker: %v\n%s", err, output)
+		os.RemoveAll(directory)
+		os.Exit(1)
+	}
+	fixtureLlamaBinary = filepath.Join(directory, "fixture-llama-server")
+	build = exec.Command("go", "build", "-o", fixtureLlamaBinary, "./cmd/omniruntime-fixture-llama-server")
+	build.Dir = root
+	if output, err := build.CombinedOutput(); err != nil {
+		fmt.Fprintf(os.Stderr, "build fixture llama-server: %v\n%s", err, output)
 		os.RemoveAll(directory)
 		os.Exit(1)
 	}
@@ -495,7 +504,7 @@ func waitWorkerActive(t *testing.T, manager *Manager, modelID string, expected i
 	waitFor(t, time.Second, func() bool {
 		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 		defer cancel()
-		health, err := instance.Client.Health(ctx)
+		health, err := instance.backend.worker.Health(ctx)
 		return err == nil && health.ActiveRequests == expected
 	})
 }

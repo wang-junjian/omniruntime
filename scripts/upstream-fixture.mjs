@@ -7,6 +7,7 @@ const revision = "0123456789abcdef0123456789abcdef01234567";
 const files = new Map([
   ["alpha.bin", Buffer.alloc(64 * 1024).map((_, index) => index % 251)],
   ["nested/beta.txt", Buffer.from("OmniRuntime small local upstream fixture\n", "utf8")],
+  ["tiny.gguf", Buffer.from("OmniRuntime tiny local GGUF transport fixture\n", "utf8")],
 ]);
 
 const args = process.argv.slice(2);
@@ -28,11 +29,11 @@ if (args[0] === "--write-manifest") {
       modelscope: "fixture/tiny-model",
       revision,
     },
-    files: [...files.keys()],
+    files: ["alpha.bin", "nested/beta.txt"],
     file_integrity: Object.fromEntries(
-      [...files].map(([name, content]) => [
+      ["alpha.bin", "nested/beta.txt"].map((name) => [
         name,
-        { size_bytes: content.length, sha256: createHash("sha256").update(content).digest("hex") },
+        { size_bytes: files.get(name).length, sha256: createHash("sha256").update(files.get(name)).digest("hex") },
       ]),
     ),
     capabilities: { streaming: false, languages: ["zh"], voice_clone: false },
@@ -55,7 +56,23 @@ if (args[0] === "--write-manifest") {
     },
   };
   await writeFile(path.join(directory, "tiny-tts-fixture-onnx.json"), `${JSON.stringify(ttsManifest, null, 2)}\n`, { mode: 0o600 });
-  console.log("已写入带真实大小和 SHA-256 的小文件 ASR/TTS fixture manifest。");
+  const llmContent = files.get("tiny.gguf");
+  const llmManifest = {
+    ...manifest,
+    id: "tiny-llm-fixture-gguf",
+    name: "Tiny Local GGUF LLM Fixture",
+    capability: "llm",
+    runtime: "gguf",
+    layout: "gguf-single-file",
+    files: ["tiny.gguf"],
+    file_integrity: {
+      "tiny.gguf": { size_bytes: llmContent.length, sha256: createHash("sha256").update(llmContent).digest("hex") },
+    },
+    capabilities: { streaming: true, languages: ["zh", "en"], voice_clone: false },
+    defaults: { num_threads: 1, context_size: 128, provider: "cpu" },
+  };
+  await writeFile(path.join(directory, "tiny-llm-fixture-gguf.json"), `${JSON.stringify(llmManifest, null, 2)}\n`, { mode: 0o600 });
+  console.log("已写入带真实大小和 SHA-256 的小文件 ASR/TTS/LLM fixture manifest。");
   process.exit(0);
 }
 

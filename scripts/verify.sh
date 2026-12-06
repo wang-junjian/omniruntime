@@ -20,6 +20,7 @@ WEB_LOG="$LOG_DIR/web.log"
 UPSTREAM_LOG="$LOG_DIR/upstream.log"
 GO_BIN="$WORK_DIR/omniruntime"
 FIXTURE_WORKER_BIN="$WORK_DIR/omniruntime-fixture-worker"
+FIXTURE_LLAMA_BIN="$WORK_DIR/omniruntime-fixture-llama-server"
 MODEL_DIR="$WORK_DIR/models"
 TASK_DIR="$WORK_DIR/tasks"
 ARTIFACT_DIR="$WORK_DIR/artifacts"
@@ -34,6 +35,7 @@ mkdir -p "$LOG_DIR" "$MODEL_DIR" "$TASK_DIR" "$ARTIFACT_DIR" "$RUNTIME_DIR" "$MA
 : >"$UPSTREAM_LOG"
 cp "$ROOT_DIR/models/manifests/sensevoice-small-onnx.json" "$MANIFEST_DIR/"
 cp "$ROOT_DIR/models/manifests/kokoro-int8-multi-lang-v1_0-onnx.json" "$MANIFEST_DIR/"
+cp "$ROOT_DIR/models/manifests/qwen2.5-0.5b-instruct-q4_k_m-gguf.json" "$MANIFEST_DIR/"
 node "$ROOT_DIR/scripts/upstream-fixture.mjs" --write-manifest "$MANIFEST_DIR"
 
 cleanup() {
@@ -77,15 +79,17 @@ go test ./...
 printf '[3/8] 运行 go vet ./...\n'
 go vet ./...
 
-printf '[4/8] 构建临时 Go 与 fixture worker 二进制\n'
+printf '[4/8] 构建临时 Go、fixture worker 与 fixture llama-server 二进制\n'
 go build -o "$GO_BIN" ./cmd/omniruntime
 go build -o "$FIXTURE_WORKER_BIN" ./cmd/omniruntime-fixture-worker
+go build -o "$FIXTURE_LLAMA_BIN" ./cmd/omniruntime-fixture-llama-server
 
 printf '[5/8] 运行 pnpm lint\n'
 pnpm --dir "$ROOT_DIR/web" lint
 
 printf '[6/8] 用 Ruby 标准库检查 OpenAPI YAML 与本地引用\n'
-ruby - "$ROOT_DIR/docs/api/openapi.yaml" <<'RUBY'
+ruby -EUTF-8:UTF-8 - "$ROOT_DIR/docs/api/openapi.yaml" <<'RUBY'
+# encoding: UTF-8
 require "yaml"
 root = YAML.load_file(ARGV[0])
 missing = []
@@ -120,6 +124,7 @@ UPSTREAM_PID=$!
 node "$ROOT_DIR/scripts/verify-flow.mjs" \
   --go-bin "$GO_BIN" \
   --fixture-worker-bin "$FIXTURE_WORKER_BIN" \
+  --fixture-llama-bin "$FIXTURE_LLAMA_BIN" \
   --manifest-dir "$MANIFEST_DIR" \
   --model-dir "$MODEL_DIR" \
   --task-dir "$TASK_DIR" \
@@ -135,6 +140,6 @@ FLOW_PID=$!
 wait "$FLOW_PID"
 FLOW_PID=""
 
-printf '阶段 0/1/2/3/4 默认验收全部通过。Go=%s Web=http://127.0.0.1:%s Upstream=%s\n' "$GO_URL" "$WEB_PORT" "$UPSTREAM_URL"
-printf '全程使用本地小文件和 fixture worker，没有访问公网或下载真实大模型；真实 ASR/TTS 由独立脚本验收。\n'
+printf '阶段 0/1/2/3/4/5 默认验收全部通过。Go=%s Web=http://127.0.0.1:%s Upstream=%s\n' "$GO_URL" "$WEB_PORT" "$UPSTREAM_URL"
+printf '全程使用本地小文件、fixture worker 和 fixture llama-server，没有访问公网或下载真实大模型；真实 ASR/TTS/LLM 由独立脚本验收。\n'
 SUCCEEDED=1

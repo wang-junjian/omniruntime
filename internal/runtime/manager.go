@@ -52,18 +52,20 @@ type Event struct {
 
 // Config wires process, artifact and worker adapters.
 type Config struct {
-	WorkerBinary   string
-	FixtureBinary  string
-	ModelDir       string
-	ArtifactDir    string
-	RuntimeDir     string
-	QueueTimeout   time.Duration
-	InferTimeout   time.Duration
-	LoadTimeout    time.Duration
-	UnloadTimeout  time.Duration
-	HealthInterval time.Duration
-	MaxConcurrency int
-	QueueCapacity  int
+	WorkerBinary       string
+	FixtureBinary      string
+	LlamaBinary        string
+	FixtureLlamaBinary string
+	ModelDir           string
+	ArtifactDir        string
+	RuntimeDir         string
+	QueueTimeout       time.Duration
+	InferTimeout       time.Duration
+	LoadTimeout        time.Duration
+	UnloadTimeout      time.Duration
+	HealthInterval     time.Duration
+	MaxConcurrency     int
+	QueueCapacity      int
 }
 
 // Manager is the only writer of instance state and process ownership.
@@ -90,7 +92,7 @@ type Instance struct {
 	Process        *exec.Cmd
 	Stdin          io.WriteCloser
 	Listener       net.Listener
-	Client         *worker.Client
+	backend        instanceBackend
 	Options        worker.LoadOptions
 	Resources      worker.Resources
 	Implementation string
@@ -178,13 +180,17 @@ func NewManager(config Config, artifacts *artifact.Store) (*Manager, error) {
 	if err := outputs.Cleanup(); err != nil {
 		return nil, err
 	}
-	return &Manager{
+	manager := &Manager{
 		config:    config,
 		artifacts: artifacts,
 		outputs:   outputs,
 		instances: make(map[string]*Instance),
 		subs:      make(map[uint64]chan Event),
-	}, nil
+	}
+	if err := manager.recoverLlamaProcesses(); err != nil {
+		return nil, err
+	}
+	return manager, nil
 }
 
 // Load starts a new process, checks health, and performs one real worker load.
@@ -192,6 +198,9 @@ func (m *Manager) Load(ctx context.Context, model manifest.Manifest, options wor
 	instanceID, err := artifact.NewRequestID()
 	if err != nil {
 		return View{}, fmt.Errorf("generate instance ID: %w", err)
+	}
+	if isDirectLlama(model) {
+		return m.loadLlama(ctx, model, instanceID)
 	}
 	executable, err := m.workerFor(model)
 	if err != nil {
@@ -227,6 +236,7 @@ func (m *Manager) Load(ctx context.Context, model manifest.Manifest, options wor
 		Capability: model.Capability,
 		Voices:     make(map[string]int32, len(model.Capabilities.Voices)),
 		Listener:   listener,
+		backend:    instanceBackend{kind: backendWorkerV1},
 		Options:    options,
 		Resources:  resources,
 		ExecSem:    make(chan struct{}, m.config.MaxConcurrency),
@@ -261,7 +271,7 @@ func (m *Manager) Load(ctx context.Context, model manifest.Manifest, options wor
 		modelRef.SizeBytes += model.FileIntegrity[file].SizeBytes
 	}
 	start := time.Now()
-	result, err := instance.Client.Load(loadCtx, worker.LoadRequest{
+	result, err := instance.backend.worker.Load(loadCtx, worker.LoadRequest{
 		Envelope: worker.Envelope{
 			ProtocolVersion: worker.ProtocolVersion,
 			RequestID:       instanceID,
@@ -404,6 +414,45 @@ type inferenceCompletion struct {
 	delivery *outputDelivery
 }
 
+type executionLease struct {
+	manager  *Manager
+	instance *Instance
+	once     sync.Once
+}
+
+func (l *executionLease) release(cleanup func()) {
+	l.once.Do(func() {
+		<-l.instance.ExecSem
+		if cleanup != nil {
+			cleanup()
+		}
+		l.manager.releaseReservation(l.instance)
+	})
+}
+
+func (m *Manager) acquireExecution(ctx context.Context, modelID string, capability manifest.Capability, language, voice string) (*executionLease, int64, error) {
+	queueStarted := time.Now()
+	instance, err := m.reserve(modelID, capability, language, voice)
+	if err != nil {
+		return nil, 0, err
+	}
+	queueTimer := time.NewTimer(m.config.QueueTimeout)
+	defer queueTimer.Stop()
+	select {
+	case instance.ExecSem <- struct{}{}:
+		return &executionLease{manager: m, instance: instance}, time.Since(queueStarted).Milliseconds(), nil
+	case <-queueTimer.C:
+		m.releaseReservation(instance)
+		return nil, 0, &task.Error{Code: "queue_timeout", Message: "推理排队超时", ModelID: modelID}
+	case <-ctx.Done():
+		m.releaseReservation(instance)
+		return nil, 0, contextError(ctx, "queue_timeout", "推理排队超时", modelID)
+	case <-instance.WaitDone:
+		m.releaseReservation(instance)
+		return nil, 0, m.workerCrashedError(instance)
+	}
+}
+
 type outputDelivery struct {
 	once    sync.Once
 	cleanup func()
@@ -422,45 +471,24 @@ func (m *Manager) runInference(ctx context.Context, modelID string, request work
 		m.cleanupQueuedRequest(request)
 		return inferenceCompletion{}, err
 	}
-	queueStarted := time.Now()
-	instance, err := m.reserve(modelID, request.Capability, request.StandardOptions.Language, request.StandardOptions.Voice)
+	lease, queueMS, err := m.acquireExecution(ctx, modelID, request.Capability, request.StandardOptions.Language, request.StandardOptions.Voice)
 	if err != nil {
 		m.cleanupQueuedRequest(request)
 		return inferenceCompletion{}, err
 	}
+	instance := lease.instance
 	request.InstanceID = instance.ID
 	request.Deadlines = worker.Deadlines{
 		QueueTimeoutMS: m.config.QueueTimeout.Milliseconds(), InferenceTimeoutMS: m.config.InferTimeout.Milliseconds(),
 	}
-	rpcStarted := false
-	defer func() {
-		if !rpcStarted {
-			m.cleanupQueuedRequest(request)
-			m.releaseReservation(instance)
-		}
-	}()
-
-	queueTimer := time.NewTimer(m.config.QueueTimeout)
-	defer queueTimer.Stop()
-	select {
-	case instance.ExecSem <- struct{}{}:
-	case <-queueTimer.C:
-		return inferenceCompletion{}, &task.Error{Code: "queue_timeout", Message: "推理排队超时", ModelID: modelID}
-	case <-ctx.Done():
-		return inferenceCompletion{}, contextError(ctx, "queue_timeout", "推理排队超时", modelID)
-	case <-instance.WaitDone:
-		return inferenceCompletion{}, m.workerCrashedError(instance)
-	}
-	queueMS := time.Since(queueStarted).Milliseconds()
-	rpcStarted = true
 	rpcDone := make(chan inferenceOutcome, 1)
 	go func() {
-		result, rpcErr := instance.Client.Infer(context.Background(), request)
-		<-instance.ExecSem
-		if request.Capability == manifest.CapabilityASR {
-			m.removeArtifact(request.RequestID)
-		}
-		m.releaseReservation(instance)
+		result, rpcErr := instance.backend.worker.Infer(context.Background(), request)
+		lease.release(func() {
+			if request.Capability == manifest.CapabilityASR {
+				m.removeArtifact(request.RequestID)
+			}
+		})
 		rpcDone <- inferenceOutcome{result: result, err: rpcErr}
 	}()
 
@@ -543,23 +571,25 @@ func (m *Manager) Unload(_ context.Context, modelID string) error {
 	m.mu.Unlock()
 	m.publish(modelID)
 
-	requestID, err := artifact.NewRequestID()
-	if err != nil {
-		return fmt.Errorf("generate unload request ID: %w", err)
-	}
-	rpcCtx, cancelRPC := context.WithTimeout(context.Background(), m.config.UnloadTimeout)
-	_, rpcErr := instance.Client.Unload(rpcCtx, worker.UnloadRequest{
-		Envelope: worker.Envelope{
-			ProtocolVersion: worker.ProtocolVersion,
-			RequestID:       requestID,
-			InstanceID:      instance.ID,
-			IdempotencyKey:  requestID,
-		},
-		WaitForRequests: false,
-	})
-	cancelRPC()
-	if rpcErr != nil {
-		log.Printf("worker unload RPC for %s: %v", instance.ID, rpcErr)
+	if instance.backend.kind == backendWorkerV1 {
+		requestID, err := artifact.NewRequestID()
+		if err != nil {
+			return fmt.Errorf("generate unload request ID: %w", err)
+		}
+		rpcCtx, cancelRPC := context.WithTimeout(context.Background(), m.config.UnloadTimeout)
+		_, rpcErr := instance.backend.worker.Unload(rpcCtx, worker.UnloadRequest{
+			Envelope: worker.Envelope{
+				ProtocolVersion: worker.ProtocolVersion,
+				RequestID:       requestID,
+				InstanceID:      instance.ID,
+				IdempotencyKey:  requestID,
+			},
+			WaitForRequests: false,
+		})
+		cancelRPC()
+		if rpcErr != nil {
+			log.Printf("worker unload RPC for %s: %v", instance.ID, rpcErr)
+		}
 	}
 
 	cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), m.config.UnloadTimeout)
@@ -676,7 +706,7 @@ func (m *Manager) reserve(modelID string, capability manifest.Capability, langua
 			return nil, &task.Error{Code: "capability_unsupported", Message: "请求 voice 不在 manifest voices 中", ModelID: modelID}
 		}
 	}
-	if instance.Reservations >= m.config.MaxConcurrency+m.config.QueueCapacity {
+	if instance.Reservations >= instance.Resources.MaxConcurrency+m.config.QueueCapacity {
 		return nil, &task.Error{Code: "queue_full", Message: "推理队列已满", ModelID: modelID}
 	}
 	if instance.Reservations == 0 {
@@ -708,7 +738,7 @@ func (m *Manager) cancelInference(instance *Instance, targetRequestID string) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	_, _ = instance.Client.Cancel(ctx, worker.CancelRequest{
+	_, _ = instance.backend.worker.Cancel(ctx, worker.CancelRequest{
 		Envelope: worker.Envelope{
 			ProtocolVersion: worker.ProtocolVersion,
 			RequestID:       requestID,
@@ -816,7 +846,7 @@ func (m *Manager) startProcess(instance *Instance, executable string) error {
 	m.mu.Lock()
 	instance.Process = cmd
 	instance.DiagnosticRef = instance.ID
-	instance.Client = worker.NewClient("http://" + instance.Listener.Addr().String())
+	instance.backend.worker = worker.NewClient("http://" + instance.Listener.Addr().String())
 	m.mu.Unlock()
 
 	go func() {
@@ -836,7 +866,7 @@ func (m *Manager) waitReady(ctx context.Context, instance *Instance, model manif
 	defer ticker.Stop()
 	for {
 		healthCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
-		health, err := instance.Client.Health(healthCtx)
+		health, err := instance.backend.worker.Health(healthCtx)
 		cancel()
 		if err == nil && health.ProtocolVersion == worker.ProtocolVersion && health.Status == "ready" &&
 			slices.Contains(health.Capabilities, string(model.Capability)) && slices.Contains(health.Runtimes, "onnx") &&

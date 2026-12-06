@@ -138,9 +138,11 @@ function ModelRow({ model, activeTask, latestTask, operationPending, onDownload,
   const runtimeReady = model.runtime.status === "ready";
   const runtimeLoading = model.runtime.status === "loading";
   const runtimeUnloading = model.runtime.status === "unloading";
+  const supportedRuntime =
+    ((model.manifest.capability === "asr" || model.manifest.capability === "tts") && model.manifest.runtime === "onnx") ||
+    (model.manifest.capability === "llm" && model.manifest.runtime === "gguf" && model.manifest.layout === "gguf-single-file");
   const canLoad =
-    (model.manifest.capability === "asr" || model.manifest.capability === "tts") &&
-    model.manifest.runtime === "onnx" &&
+    supportedRuntime &&
     model.status === "downloaded" &&
     (model.runtime.status === "stopped" || model.runtime.status === "failed") &&
     !active;
@@ -158,6 +160,9 @@ function ModelRow({ model, activeTask, latestTask, operationPending, onDownload,
           <div className="flex flex-wrap items-center gap-2">
             <Badge variant={model.status === "downloaded" ? "default" : "outline"}>{statusLabel(model.status)}</Badge>
             <Badge variant={runtimeReady ? "default" : "outline"}>{runtimeLabel}</Badge>
+            {model.manifest.capability === "llm" && model.manifest.capabilities.streaming ? (
+              <Badge variant="outline">stream:true 聊天</Badge>
+            ) : null}
           </div>
         </div>
 
@@ -176,7 +181,7 @@ function ModelRow({ model, activeTask, latestTask, operationPending, onDownload,
         {model.runtime.model_instance_id ? (
           <dl className="mt-4 grid grid-cols-2 gap-x-5 gap-y-4 md:grid-cols-4">
             <ModelFact label="实例 ID" value={model.runtime.model_instance_id} mono />
-            <ModelFact label="Worker 版本" value={model.runtime.worker_version ?? "未知"} mono />
+            <ModelFact label="后端版本" value={model.runtime.worker_version ?? "未知"} mono />
             {model.runtime.load_ms !== undefined ? <ModelFact label="加载耗时" value={`${model.runtime.load_ms} ms`} /> : null}
           </dl>
         ) : null}

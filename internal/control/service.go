@@ -100,8 +100,10 @@ func (s *Service) CreateLoad(modelID string, request LoadRequest) (task.View, er
 	if !found {
 		return task.View{}, &task.Error{Code: "model_not_found", Message: "模型不存在", ModelID: modelID}
 	}
-	if (item.Capability != manifest.CapabilityASR && item.Capability != manifest.CapabilityTTS) || item.Runtime != manifest.RuntimeONNX {
-		return task.View{}, &task.Error{Code: "capability_unsupported", Message: "该模型不是受支持的 ONNX ASR 或 TTS 模型", ModelID: modelID}
+	supportedONNX := (item.Capability == manifest.CapabilityASR || item.Capability == manifest.CapabilityTTS) && item.Runtime == manifest.RuntimeONNX
+	supportedGGUF := item.Capability == manifest.CapabilityLLM && item.Runtime == manifest.RuntimeGGUF && item.Layout == "gguf-single-file"
+	if !supportedONNX && !supportedGGUF {
+		return task.View{}, &task.Error{Code: "capability_unsupported", Message: "该模型不是受支持的 ONNX ASR/TTS 或 GGUF LLM 模型", ModelID: modelID}
 	}
 	if rt := s.runtime.View(modelID); rt.Status == runtime.StatusReady {
 		return task.View{}, &task.Error{Code: "instance_conflict", Message: "模型已加载", ModelID: modelID}

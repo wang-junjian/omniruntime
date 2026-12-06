@@ -112,9 +112,10 @@ wait_for_url() {
 }
 
 build() {
-  printf '准备 sherpa-onnx 和真实 ONNX worker。\n'
+  printf '准备 sherpa-onnx、真实 ONNX worker 和 llama.cpp。\n'
   "$ROOT_DIR/scripts/fetch-sherpa-onnx.sh" "$ROOT_DIR/third_party/sherpa-onnx"
   "$ROOT_DIR/scripts/build-onnx-worker.sh" "$ROOT_DIR/third_party/sherpa-onnx" "$ROOT_DIR/bin"
+  "$ROOT_DIR/scripts/fetch-llama-cpp.sh" "$ROOT_DIR/third_party/llama.cpp"
   (
     cd "$ROOT_DIR"
     go build -o "$ROOT_DIR/bin/omniruntime" ./cmd/omniruntime
@@ -140,6 +141,7 @@ start_services() {
     -artifact-dir "$ROOT_DIR/data/artifacts" \
     -runtime-dir "$ROOT_DIR/data/runtime" \
     -worker-binary "$ROOT_DIR/bin/omniruntime-worker" \
+    -llama-binary "$ROOT_DIR/third_party/llama.cpp/llama-server" \
     > "$GO_LOG" 2>&1 &
   GO_PID=$!
   STARTED=1

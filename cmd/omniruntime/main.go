@@ -39,6 +39,8 @@ func run() error {
 	runtimeDir := flag.String("runtime-dir", "data/runtime", "directory containing worker diagnostics")
 	workerBinary := flag.String("worker-binary", "", "path to the real ONNX worker executable")
 	fixtureBinary := flag.String("fixture-worker-binary", "", "path to the fixture worker executable")
+	llamaBinary := flag.String("llama-binary", "", "path to the real llama-server executable")
+	fixtureLlamaBinary := flag.String("fixture-llama-binary", "", "path to the fixture llama-server executable")
 	downloadWorkers := flag.Int("download-workers", 1, "number of concurrent task workers")
 	queueCapacity := flag.Int("task-queue-capacity", 8, "maximum queued tasks")
 	maxConcurrency := flag.Int("max-concurrency", 1, "maximum concurrent inference per instance")
@@ -64,13 +66,15 @@ func run() error {
 	}
 
 	runtimeManager, err := runtime.NewManager(runtime.Config{
-		WorkerBinary:   *workerBinary,
-		FixtureBinary:  *fixtureBinary,
-		ModelDir:       *modelDir,
-		ArtifactDir:    *artifactDir,
-		RuntimeDir:     *runtimeDir,
-		MaxConcurrency: *maxConcurrency,
-		QueueCapacity:  *inferenceQueue,
+		WorkerBinary:       *workerBinary,
+		FixtureBinary:      *fixtureBinary,
+		LlamaBinary:        *llamaBinary,
+		FixtureLlamaBinary: *fixtureLlamaBinary,
+		ModelDir:           *modelDir,
+		ArtifactDir:        *artifactDir,
+		RuntimeDir:         *runtimeDir,
+		MaxConcurrency:     *maxConcurrency,
+		QueueCapacity:      *inferenceQueue,
 	}, artifacts)
 	if err != nil {
 		return fmt.Errorf("initialize runtime manager: %w", err)

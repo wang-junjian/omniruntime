@@ -19,7 +19,7 @@ function parseArgs(args) {
 
 const options = parseArgs(process.argv.slice(2));
 for (const name of [
-  "go-bin", "fixture-worker-bin", "manifest-dir", "model-dir", "task-dir",
+  "go-bin", "fixture-worker-bin", "fixture-llama-bin", "manifest-dir", "model-dir", "task-dir",
   "artifact-dir", "runtime-dir", "go-log", "web-log", "go-port", "web-port",
   "upstream-url", "web-server",
 ]) {
@@ -47,10 +47,19 @@ async function startGo() {
       "-artifact-dir", options["artifact-dir"],
       "-runtime-dir", options["runtime-dir"],
       "-fixture-worker-binary", options["fixture-worker-bin"],
+      "-fixture-llama-binary", options["fixture-llama-bin"],
+      "-queue-capacity", "0",
       "-huggingface-base-url", upstreamURL,
       "-modelscope-base-url", upstreamURL,
     ],
-    { stdio: ["ignore", "pipe", "pipe"] },
+    {
+      env: {
+        ...process.env,
+        OMNIRUNTIME_FIXTURE_LLAMA_CHUNK_DELAY_MS: "60",
+        OMNIRUNTIME_FIXTURE_LLAMA_IGNORE_DISCONNECT: "1",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    },
   );
   goProcess.stdout.pipe(log);
   goProcess.stderr.pipe(log);
@@ -174,6 +183,22 @@ async function getTTSModel(baseURL = goURL) {
   return (await jsonRequest(baseURL, "/api/models/tiny-tts-fixture-onnx")).payload;
 }
 
+async function createLLMDownload(baseURL = goURL) {
+  return (await jsonRequest(baseURL, "/api/models/download", { method: "POST", body: { model_id: "tiny-llm-fixture-gguf" }, expected: 202 })).payload;
+}
+
+async function createLLMLoad(baseURL = goURL) {
+  return (await jsonRequest(baseURL, "/api/models/tiny-llm-fixture-gguf/load", { method: "POST", body: {}, expected: 202 })).payload;
+}
+
+async function createLLMUnload(baseURL = goURL) {
+  return (await jsonRequest(baseURL, "/api/models/tiny-llm-fixture-gguf/unload", { method: "POST", body: {}, expected: 202 })).payload;
+}
+
+async function getLLMModel(baseURL = goURL) {
+  return (await jsonRequest(baseURL, "/api/models/tiny-llm-fixture-gguf")).payload;
+}
+
 async function waitTask(id, expected = "succeeded", baseURL = goURL) {
   const deadline = Date.now() + taskTimeout;
   let task;
@@ -288,6 +313,105 @@ class SSEClient {
   }
 }
 
+class ChatStreamClient {
+  constructor(baseURL, raw) {
+    this.baseURL = baseURL;
+    this.raw = raw ?? JSON.stringify({ model: "tiny-llm-fixture-gguf", messages: [{ role: "user", content: "hello" }], stream: true, max_tokens: 32 });
+    this.buffer = "";
+  }
+
+  async open() {
+    this.response = await fetch(`${this.baseURL}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: this.raw,
+      signal: AbortSignal.timeout(10000),
+    });
+    if (this.response.status !== 200) {
+      const payload = await this.response.json().catch(() => null);
+      const error = new Error(`chat status ${this.response.status}: ${JSON.stringify(payload)}`);
+      error.status = this.response.status;
+      error.payload = payload;
+      throw error;
+    }
+    assert.match(this.response.headers.get("content-type") ?? "", /^text\/event-stream; charset=utf-8/);
+    this.reader = this.response.body.getReader();
+    this.decoder = new TextDecoder();
+    return this;
+  }
+
+  async next() {
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      const boundary = this.buffer.search(/\r?\n\r?\n/);
+      if (boundary >= 0) {
+        const separator = this.buffer.slice(boundary).match(/^\r?\n\r?\n/)[0];
+        const raw = this.buffer.slice(0, boundary);
+        this.buffer = this.buffer.slice(boundary + separator.length);
+        let data = "";
+        for (const line of raw.split(/\r?\n/)) {
+          if (line.startsWith("data: ")) data += line.slice(6);
+        }
+        if (data) return data;
+        continue;
+      }
+      const remaining = Math.max(1, deadline - Date.now());
+      const result = await Promise.race([
+        this.reader.read(),
+        delay(remaining).then(() => ({ timeout: true })),
+      ]);
+      if (result.timeout) throw new Error("等待 chat SSE 事件超时");
+      if (result.done) throw new Error("chat SSE 在 [DONE] 前关闭");
+      this.buffer += this.decoder.decode(result.value, { stream: true });
+    }
+    throw new Error("等待 chat SSE 事件超时");
+  }
+
+  async collect() {
+    const chunks = [];
+    for (;;) {
+      const data = await this.next();
+      if (data === "[DONE]") return chunks;
+      chunks.push(JSON.parse(data));
+    }
+  }
+
+  async close() {
+    await this.reader?.cancel();
+  }
+}
+
+async function chatCompletion(baseURL) {
+  const stream = await new ChatStreamClient(baseURL).open();
+  const chunks = await stream.collect();
+  await stream.close();
+  return { response: stream.response, chunks };
+}
+
+function assertPublicChatChunks(chunks, instanceID, response) {
+  assert.equal(chunks.length, 5);
+  const requestID = response.headers.get("x-omniruntime-request-id");
+  assert.match(requestID ?? "", /^[0-9a-f-]{36}$/);
+  assert.equal(response.headers.get("x-omniruntime-instance-id"), instanceID);
+  assert.equal(response.headers.get("x-omniruntime-implementation"), "fixture-only");
+  assert.ok(Number(response.headers.get("x-omniruntime-queue-ms")) >= 0);
+  assert.equal(response.headers.get("cache-control"), "no-cache");
+  assert.equal(response.headers.get("x-accel-buffering"), "no");
+  assert.equal(chunks[0].id, `chatcmpl-${requestID}`);
+  assert.equal(chunks[0].object, "chat.completion.chunk");
+  assert.equal(chunks[0].model, "tiny-llm-fixture-gguf");
+  assert.deepEqual(chunks[0].choices[0].delta, { role: "assistant", content: "" });
+  assert.deepEqual(chunks.slice(1, 4).map((chunk) => chunk.choices[0].delta.content), ["FIXTURE ", "流式", "响应"]);
+  assert.equal(chunks[4].choices[0].finish_reason, "stop");
+  for (const chunk of chunks) {
+    assert.equal(chunk.id, chunks[0].id);
+    assert.equal(chunk.created, chunks[0].created);
+    assert.equal(chunk.system_fingerprint, undefined);
+    assert.equal(chunk.timings, undefined);
+    assert.equal(chunk.usage, undefined);
+  }
+}
+
 async function exists(filename) {
   try {
     await stat(filename);
@@ -379,7 +503,7 @@ async function main() {
   await waitForServer(`${upstreamURL}/_fixture/state`);
   await startGo();
   const initialModels = (await jsonRequest(goURL, "/api/models")).payload.models;
-  assert.deepEqual(initialModels.map((model) => model.manifest.id).sort(), ["kokoro-int8-multi-lang-v1_0-onnx", "sensevoice-small-onnx", "tiny-fixture-onnx", "tiny-tts-fixture-onnx"]);
+  assert.deepEqual(initialModels.map((model) => model.manifest.id).sort(), ["kokoro-int8-multi-lang-v1_0-onnx", "qwen2.5-0.5b-instruct-q4_k_m-gguf", "sensevoice-small-onnx", "tiny-fixture-onnx", "tiny-llm-fixture-gguf", "tiny-tts-fixture-onnx"]);
   const senseVoice = initialModels.find((model) => model.manifest.id === "sensevoice-small-onnx");
   assert.equal(senseVoice.status, "not_downloaded");
   assert.equal(senseVoice.manifest.source.revision, "2365baeacb507f821a0c8120fcee3d484dba7a07");
@@ -543,6 +667,76 @@ async function main() {
   assert.equal((await readdir(path.join(options["runtime-dir"], "output"))).length, 0);
   console.log("通过: TTS 卸载和输出清理。");
 
+  task = await createLLMDownload();
+  await waitTask(task.id);
+  const llmDownloaded = await getLLMModel();
+  assert.equal(llmDownloaded.status, "downloaded");
+  assert.equal(llmDownloaded.files.length, 1);
+  assert.equal(llmDownloaded.files[0].verified, true);
+  task = await createLLMLoad();
+  await waitTask(task.id);
+  const llmLoaded = await getLLMModel();
+  assertRuntime(llmLoaded, "ready");
+  assert.match(llmLoaded.runtime.worker_version, /fixture-only/);
+  const llmInstance = llmLoaded.runtime.model_instance_id;
+  const firstChat = await chatCompletion(goURL);
+  assertPublicChatChunks(firstChat.chunks, llmInstance, firstChat.response);
+  const secondChat = await chatCompletion(goURL);
+  assertPublicChatChunks(secondChat.chunks, llmInstance, secondChat.response);
+  console.log("通过: tiny GGUF 下载、独立 fixture llama-server 加载、两次同实例公开 SSE 和首空 content 帧。");
+
+  for (const test of [
+    { name: "缺省 stream", raw: `{"model":"tiny-llm-fixture-gguf","messages":[{"role":"user","content":"hello"}]}`, status: 422, code: "capability_unsupported" },
+    { name: "false stream", raw: `{"model":"tiny-llm-fixture-gguf","messages":[{"role":"user","content":"hello"}],"stream":false}`, status: 422, code: "capability_unsupported" },
+    { name: "重复键", raw: `{"model":"tiny-llm-fixture-gguf","model":"tiny-llm-fixture-gguf","messages":[{"role":"user","content":"hello"}],"stream":true}`, status: 400, code: "invalid_request" },
+    { name: "未知字段", raw: `{"model":"tiny-llm-fixture-gguf","messages":[{"role":"user","content":"hello"}],"stream":true,"unknown":1}`, status: 400, code: "invalid_request" },
+    { name: "工具未实现", raw: `{"model":"tiny-llm-fixture-gguf","messages":[{"role":"user","content":"hello"}],"stream":true,"tools":[]}`, status: 422, code: "capability_unsupported" },
+    { name: "null 参数", raw: `{"model":"tiny-llm-fixture-gguf","messages":[{"role":"user","content":"hello"}],"stream":true,"temperature":null}`, status: 400, code: "invalid_request" },
+  ]) {
+    const response = await fetch(`${goURL}/v1/chat/completions`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: test.raw,
+    });
+    const payload = await response.json();
+    assert.equal(response.status, test.status, `${test.name}: ${JSON.stringify(payload)}`);
+    assert.equal(payload.error.code, test.code, test.name);
+  }
+  console.log("通过: chat 严格 JSON、stream:true 和未实现字段错误。");
+
+  const cancelledChat = await new ChatStreamClient(goURL).open();
+  const firstCancelledChunk = JSON.parse(await cancelledChat.next());
+  assert.deepEqual(firstCancelledChunk.choices[0].delta, { role: "assistant", content: "" });
+  await cancelledChat.close();
+  let blockedStatus = 0;
+  try {
+    await new ChatStreamClient(goURL).open();
+  } catch (error) {
+    blockedStatus = error.status;
+  }
+  assert.equal(blockedStatus, 429, "fixture handler 退出前不得释放 LLM 执行槽");
+  let reusedChat;
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    try {
+      reusedChat = await new ChatStreamClient(goURL).open();
+      break;
+    } catch (error) {
+      assert.equal(error.status, 429);
+      await delay(20);
+    }
+  }
+  assert.ok(reusedChat, "取消后的同实例请求未恢复");
+  const reusedChunks = await reusedChat.collect();
+  await reusedChat.close();
+  assertPublicChatChunks(reusedChunks, llmInstance, reusedChat.response);
+  console.log("通过: 首增量后断连、/slots 收敛前 queue_full 和同实例槽复用。");
+
+  task = await createLLMUnload();
+  await waitTask(task.id);
+  assertRuntime(await getLLMModel(), "stopped");
+  task = await jsonRequest(goURL, "/api/models/tiny-llm-fixture-gguf", { method: "DELETE", expected: 202 }).then((result) => result.payload);
+  await waitTask(task.id);
+  assert.equal((await getLLMModel()).status, "not_downloaded");
+  console.log("通过: GGUF LLM 卸载、进程回收和删除。");
+
   await startWeb();
   for (const [route, text] of [["/", "我的模型"], ["/tasks", "任务"], ["/playground", "Playground"], ["/playground", "语音合成"]]) {
     const response = await fetch(`${webURL}${route}`);
@@ -591,6 +785,21 @@ async function main() {
   await waitTask(task.id, "succeeded", webURL);
   assert.equal((await getTTSModel(webURL)).status, "not_downloaded");
   console.log("通过: standalone 独立 TTS Playground、同源 JSON/WAV、卸载和删除。");
+
+  task = await createLLMDownload(webURL);
+  await waitTask(task.id, "succeeded", webURL);
+  task = await createLLMLoad(webURL);
+  await waitTask(task.id, "succeeded", webURL);
+  const webLLMLoaded = await getLLMModel(webURL);
+  assertRuntime(webLLMLoaded, "ready");
+  const webChat = await chatCompletion(webURL);
+  assertPublicChatChunks(webChat.chunks, webLLMLoaded.runtime.model_instance_id, webChat.response);
+  task = await createLLMUnload(webURL);
+  await waitTask(task.id, "succeeded", webURL);
+  task = await jsonRequest(webURL, "/api/models/tiny-llm-fixture-gguf", { method: "DELETE", expected: 202 }).then((result) => result.payload);
+  await waitTask(task.id, "succeeded", webURL);
+  assert.equal((await getLLMModel(webURL)).status, "not_downloaded");
+  console.log("通过: standalone 模型页、同源 GGUF 下载/加载、stream:true SSE、卸载和删除。");
 }
 
 async function readDirSafe(dir) {
@@ -604,7 +813,7 @@ async function readDirSafe(dir) {
 
 try {
   await main();
-  console.log("阶段 2/3/4 真实本地集成验收全部通过。未运行真实 ASR 或 TTS。");
+  console.log("阶段 2/3/4/5 真实本地集成验收全部通过。未运行真实 ASR、TTS 或 LLM。");
 } finally {
   await stopWeb();
   await stopGo("SIGKILL");

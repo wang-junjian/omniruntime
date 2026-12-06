@@ -34,6 +34,7 @@ var (
 	modelContent        = []byte{1, 2, 3}
 	tokensContent       = []byte{4, 5}
 	fixtureWorkerBinary string
+	fixtureLlamaBinary  string
 )
 
 func TestMain(m *testing.M) {
@@ -50,6 +51,14 @@ func TestMain(m *testing.M) {
 	build.Dir = root
 	if output, err := build.CombinedOutput(); err != nil {
 		fmt.Fprintf(os.Stderr, "build fixture worker: %v\n%s", err, output)
+		os.RemoveAll(directory)
+		os.Exit(1)
+	}
+	fixtureLlamaBinary = filepath.Join(directory, "fixture-llama-server")
+	build = exec.Command("go", "build", "-o", fixtureLlamaBinary, "./cmd/omniruntime-fixture-llama-server")
+	build.Dir = root
+	if output, err := build.CombinedOutput(); err != nil {
+		fmt.Fprintf(os.Stderr, "build fixture llama-server: %v\n%s", err, output)
 		os.RemoveAll(directory)
 		os.Exit(1)
 	}
@@ -262,7 +271,7 @@ func TestHTTPErrorsAndMethods(t *testing.T) {
 		{name: "events method", method: http.MethodPost, path: "/api/events", status: 405, code: "method_not_allowed", allow: http.MethodGet},
 		{name: "unimplemented search is not successful", method: http.MethodGet, path: "/api/models/search", status: 404, code: "model_not_found", modelID: "search"},
 		{name: "load with invalid JSON", method: http.MethodPost, path: "/api/models/a-model/load", status: 400, code: "invalid_request", modelID: "a-model"},
-		{name: "future inference route", method: http.MethodPost, path: "/v1/chat/completions", status: 404, code: "route_not_found"},
+		{name: "invalid chat request", method: http.MethodPost, path: "/v1/chat/completions", status: 400, code: "invalid_request"},
 		{name: "planned audio stream is not registered", method: http.MethodGet, path: "/v1/audio/stream", status: 404, code: "route_not_found"},
 	}
 	for _, test := range tests {
@@ -505,10 +514,12 @@ func TestHealthAndReady(t *testing.T) {
 
 type apiFixture struct {
 	server       *httptest.Server
+	handler      http.Handler
 	tasks        *task.Manager
 	runtime      *runtime.Manager
 	artifactRoot string
 	runtimeRoot  string
+	modelDir     string
 }
 
 func newAPIFixture(t *testing.T, manifests []manifest.Manifest, upstream string, start bool, capacity int) apiFixture {
@@ -533,7 +544,7 @@ func newAPIFixtureWithRegistry(t *testing.T, registry *model.Registry, modelDir,
 		t.Fatal(err)
 	}
 	runtimeRoot := t.TempDir()
-	runtimeManager, err := runtime.NewManager(runtime.Config{ModelDir: modelDir, ArtifactDir: artifacts.Root(), RuntimeDir: runtimeRoot, FixtureBinary: fixtureWorkerBinary}, artifacts)
+	runtimeManager, err := runtime.NewManager(runtime.Config{ModelDir: modelDir, ArtifactDir: artifacts.Root(), RuntimeDir: runtimeRoot, FixtureBinary: fixtureWorkerBinary, FixtureLlamaBinary: fixtureLlamaBinary}, artifacts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -543,13 +554,14 @@ func newAPIFixtureWithRegistry(t *testing.T, registry *model.Registry, modelDir,
 			t.Fatal(err)
 		}
 	}
-	server := httptest.NewServer(httpapi.New(service, manager, runtimeManager, artifacts))
+	handler := httpapi.New(service, manager, runtimeManager, artifacts)
+	server := httptest.NewServer(handler)
 	t.Cleanup(func() {
 		server.Close()
 		_ = runtimeManager.Close(context.Background())
 		manager.Close()
 	})
-	return apiFixture{server: server, tasks: manager, runtime: runtimeManager, artifactRoot: artifacts.Root(), runtimeRoot: runtimeRoot}
+	return apiFixture{server: server, handler: handler, tasks: manager, runtime: runtimeManager, artifactRoot: artifacts.Root(), runtimeRoot: runtimeRoot, modelDir: modelDir}
 }
 
 func request(t *testing.T, method, url string, body io.Reader) *http.Response {
