@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"sync"
 
 	"github.com/wang-junjian/omniruntime/internal/manifest"
 	"github.com/wang-junjian/omniruntime/internal/runtime"
@@ -43,9 +44,10 @@ type ModelView struct {
 	Runtime  runtime.View      `json:"runtime"`
 }
 
-// Registry has a fixed manifest set. File state is read on every query.
+// Registry owns the live manifest set. File state is read on every query.
 type Registry struct {
 	modelDir string
+	mu       sync.RWMutex
 	entries  []manifest.Manifest
 	byID     map[string]int
 }
@@ -68,9 +70,15 @@ func NewRegistry(manifests []manifest.Manifest, modelDir string) *Registry {
 
 // List returns all models sorted by manifest ID.
 func (r *Registry) List() ([]ModelView, error) {
-	views := make([]ModelView, len(r.entries))
+	r.mu.RLock()
+	entries := make([]manifest.Manifest, len(r.entries))
 	for i := range r.entries {
-		view, err := r.view(r.entries[i])
+		entries[i] = r.entries[i].Clone()
+	}
+	r.mu.RUnlock()
+	views := make([]ModelView, len(entries))
+	for i := range entries {
+		view, err := r.view(entries[i])
 		if err != nil {
 			return nil, err
 		}
@@ -81,11 +89,15 @@ func (r *Registry) List() ([]ModelView, error) {
 
 // Get returns one model by its exact manifest ID.
 func (r *Registry) Get(id string) (ModelView, bool, error) {
+	r.mu.RLock()
 	index, ok := r.byID[id]
 	if !ok {
+		r.mu.RUnlock()
 		return ModelView{}, false, nil
 	}
-	view, err := r.view(r.entries[index])
+	item := r.entries[index].Clone()
+	r.mu.RUnlock()
+	view, err := r.view(item)
 	if err != nil {
 		return ModelView{}, true, err
 	}
@@ -94,11 +106,45 @@ func (r *Registry) Get(id string) (ModelView, bool, error) {
 
 // Manifest returns an immutable manifest copy without inspecting file contents.
 func (r *Registry) Manifest(id string) (manifest.Manifest, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	index, ok := r.byID[id]
 	if !ok {
 		return manifest.Manifest{}, false
 	}
 	return r.entries[index].Clone(), true
+}
+
+// Add inserts a new manifest and keeps the public ID ordering stable.
+func (r *Registry) Add(item manifest.Manifest) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, exists := r.byID[item.ID]; exists {
+		return false
+	}
+	r.entries = append(r.entries, item.Clone())
+	sort.Slice(r.entries, func(i, j int) bool {
+		return r.entries[i].ID < r.entries[j].ID
+	})
+	for i := range r.entries {
+		r.byID[r.entries[i].ID] = i
+	}
+	return true
+}
+
+// Replace updates a manifest without changing its stable model ID.
+func (r *Registry) Replace(id string, item manifest.Manifest) bool {
+	if id != item.ID {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	index, exists := r.byID[id]
+	if !exists {
+		return false
+	}
+	r.entries[index] = item.Clone()
+	return true
 }
 
 func (r *Registry) view(item manifest.Manifest) (ModelView, error) {

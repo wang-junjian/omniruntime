@@ -47,6 +47,7 @@ func run() error {
 	queueCapacity := flag.Int("task-queue-capacity", 8, "maximum queued tasks")
 	maxConcurrency := flag.Int("max-concurrency", 1, "maximum concurrent inference per instance")
 	inferenceQueue := flag.Int("queue-capacity", 8, "maximum queued inference requests per instance")
+	inferenceTimeout := flag.Duration("inference-timeout", 60*time.Second, "maximum inference duration per request")
 	huggingFaceBase := flag.String("huggingface-base-url", "https://huggingface.co", "Hugging Face base URL")
 	modelScopeBase := flag.String("modelscope-base-url", "https://modelscope.cn", "ModelScope base URL")
 	flag.Parse()
@@ -79,6 +80,7 @@ func run() error {
 		RuntimeDir:         *runtimeDir,
 		MaxConcurrency:     *maxConcurrency,
 		QueueCapacity:      *inferenceQueue,
+		InferTimeout:       *inferenceTimeout,
 	}, artifacts)
 	if err != nil {
 		return fmt.Errorf("initialize runtime manager: %w", err)
@@ -90,7 +92,7 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("initialize downloader: %w", err)
 	}
-	service := control.New(registry, tasks, runtimeManager, artifacts, downloader, *modelDir)
+	service := control.New(registry, tasks, runtimeManager, artifacts, downloader, *modelDir, *manifestDir)
 	listener, err := net.Listen("tcp", *listen)
 	if err != nil {
 		return fmt.Errorf("listen on %s: %w", *listen, err)

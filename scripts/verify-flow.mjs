@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { createWriteStream } from "node:fs";
 import { mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -399,6 +399,167 @@ class ChatStreamClient {
   }
 }
 
+class AudioStreamClient {
+  constructor(baseURL, initialCredit = 1048576) {
+    this.url = `${baseURL.replace(/^http/, "ws")}/v1/audio/stream`;
+    this.initialCredit = initialCredit;
+    this.requestID = randomUUID();
+    this.queue = [];
+    this.waiters = [];
+  }
+
+  async open() {
+    this.socket = new WebSocket(this.url, "omniruntime.v1");
+    this.socket.addEventListener("message", (event) => this.push(JSON.parse(event.data)));
+    this.socket.addEventListener("close", (event) => {
+      this.closed = { type: "$close", code: event.code, reason: event.reason };
+      this.push(this.closed);
+    });
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("WebSocket Upgrade 超时")), 5000);
+      this.socket.addEventListener("open", () => {
+        clearTimeout(timer);
+        resolve();
+      }, { once: true });
+      this.socket.addEventListener("error", () => {
+        clearTimeout(timer);
+        reject(new Error("WebSocket 连接失败"));
+      }, { once: true });
+    });
+    return this;
+  }
+
+  push(frame) {
+    const waiter = this.waiters.shift();
+    if (waiter) {
+      clearTimeout(waiter.timer);
+      waiter.resolve(frame);
+    } else {
+      this.queue.push(frame);
+    }
+  }
+
+  next(timeout = 5000) {
+    if (this.queue.length > 0) return Promise.resolve(this.queue.shift());
+    return new Promise((resolve, reject) => {
+      const waiter = { resolve, reject };
+      waiter.timer = setTimeout(() => {
+        this.waiters.splice(this.waiters.indexOf(waiter), 1);
+        reject(new Error("等待 WebSocket 帧超时"));
+      }, timeout);
+      this.waiters.push(waiter);
+    });
+  }
+
+  send(value) {
+    this.socket.send(JSON.stringify(value));
+  }
+
+  start() {
+    this.send({
+      type: "start", protocol_version: "1.0", request_id: this.requestID, idempotency_key: this.requestID,
+      model: "tiny-llm-fixture-gguf", capability: "llm",
+      input: { messages: [{ role: "user", content: "hello" }] },
+      standard_options: { max_tokens: 32 }, runtime_options: {},
+      deadlines: { queue_timeout_ms: 5000, inference_timeout_ms: 60000 },
+      initial_credit_bytes: this.initialCredit,
+    });
+  }
+
+  credit(instanceID, additionalBytes) {
+    this.send({ type: "credit", protocol_version: "1.0", request_id: this.requestID, model_instance_id: instanceID, additional_bytes: additionalBytes });
+  }
+
+  cancel(instanceID) {
+    this.send({ type: "cancel", protocol_version: "1.0", request_id: this.requestID, model_instance_id: instanceID });
+  }
+
+  close() {
+    if (this.socket.readyState === WebSocket.OPEN) this.socket.close();
+  }
+}
+
+function assertAudioFrame(frame, type, requestID, instanceID, sequence) {
+  assert.equal(frame.type, type);
+  assert.equal(frame.protocol_version, "1.0");
+  assert.equal(frame.request_id, requestID);
+  assert.equal(frame.model_instance_id, instanceID);
+  assert.equal(frame.sequence, sequence);
+}
+
+async function verifyAudioStreamCredit(baseURL, instanceID) {
+  const stream = await new AudioStreamClient(baseURL, 8).open();
+  stream.start();
+  const accepted = await stream.next();
+  assertAudioFrame(accepted, "accepted", stream.requestID, instanceID, 1);
+  const first = await stream.next();
+  assertAudioFrame(first, "text_delta", stream.requestID, instanceID, 2);
+  assert.equal(first.text, "FIXTURE ");
+  assert.equal(first.byte_length, 8);
+  await assert.rejects(stream.next(150), /超时/);
+  stream.credit(instanceID, 6);
+  const second = await stream.next();
+  assertAudioFrame(second, "text_delta", stream.requestID, instanceID, 3);
+  assert.equal(second.text, "流式");
+  stream.credit(instanceID, 6);
+  const third = await stream.next();
+  assertAudioFrame(third, "text_delta", stream.requestID, instanceID, 4);
+  assert.equal(third.text, "响应");
+  const completed = await stream.next();
+  assertAudioFrame(completed, "completed", stream.requestID, instanceID, 5);
+  assert.equal(completed.output.finish_reason, "stop");
+  assert.deepEqual(completed.output.artifacts, []);
+  assert.ok(completed.metrics.queue_ms >= 0);
+  assert.ok(completed.metrics.inference_ms >= 0);
+  assert.ok(completed.metrics.time_to_first_output_ms >= 0);
+  const closed = await stream.next();
+  assert.equal(closed.type, "$close");
+  assert.equal(closed.code, 1000);
+}
+
+async function openAcceptedAudioStream(baseURL, instanceID) {
+  const stream = await new AudioStreamClient(baseURL).open();
+  stream.start();
+  const accepted = await stream.next();
+  if (accepted.type === "error") {
+    stream.close();
+    const error = new Error(accepted.error.code);
+    error.code = accepted.error.code;
+    throw error;
+  }
+  assertAudioFrame(accepted, "accepted", stream.requestID, instanceID, 1);
+  return stream;
+}
+
+async function verifyAudioStreamCancelAndRecovery(baseURL, instanceID) {
+  const stream = await openAcceptedAudioStream(baseURL, instanceID);
+  assert.equal((await stream.next()).type, "text_delta");
+  stream.cancel(instanceID);
+  const terminal = await stream.next();
+  assert.equal(terminal.type, "error");
+  assert.equal(terminal.error.code, "cancelled");
+  await assert.rejects(openAcceptedAudioStream(baseURL, instanceID), (error) => error.code === "queue_full");
+  let reused;
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    try {
+      reused = await openAcceptedAudioStream(baseURL, instanceID);
+      break;
+    } catch (error) {
+      assert.equal(error.code, "queue_full");
+      await delay(20);
+    }
+  }
+  assert.ok(reused, "WebSocket 取消后未恢复同实例执行槽");
+  const texts = [];
+  for (;;) {
+    const frame = await reused.next();
+    if (frame.type === "completed") break;
+    assert.equal(frame.type, "text_delta");
+    texts.push(frame.text);
+  }
+  assert.deepEqual(texts, ["FIXTURE ", "流式", "响应"]);
+}
+
 async function chatCompletion(baseURL) {
   const stream = await new ChatStreamClient(baseURL).open();
   const chunks = await stream.collect();
@@ -521,7 +682,7 @@ async function main() {
   await waitForServer(`${upstreamURL}/_fixture/state`);
   await startGo();
   const initialModels = (await jsonRequest(goURL, "/api/models")).payload.models;
-  assert.deepEqual(initialModels.map((model) => model.manifest.id).sort(), ["kokoro-int8-multi-lang-v1_0-onnx", "qwen2.5-0.5b-instruct-q4_k_m-gguf", "sensevoice-small-onnx", "tiny-fixture-onnx", "tiny-llm-fixture-gguf", "tiny-tts-fixture-mlx", "tiny-tts-fixture-onnx", "voxcpm2-8bit-mlx"]);
+  assert.deepEqual(initialModels.map((model) => model.manifest.id).sort(), ["kokoro-int8-multi-lang-v1_0-onnx", "minicpm-v-4.7-1b-q4_k_m-gguf", "qwen3.5-0.8b-q4_0-gguf", "sensevoice-small-onnx", "tiny-fixture-onnx", "tiny-llm-fixture-gguf", "tiny-tts-fixture-mlx", "tiny-tts-fixture-onnx", "voxcpm2-8bit-mlx"]);
   const senseVoice = initialModels.find((model) => model.manifest.id === "sensevoice-small-onnx");
   assert.equal(senseVoice.status, "not_downloaded");
   assert.equal(senseVoice.manifest.source.revision, "2365baeacb507f821a0c8120fcee3d484dba7a07");
@@ -587,8 +748,8 @@ async function main() {
 
   const missing = await jsonRequest(goURL, "/api/models/missing", { expected: 404 });
   assert.equal(missing.payload.error.code, "model_not_found");
-  const method = await jsonRequest(goURL, "/api/models/tiny-fixture-onnx", { method: "PUT", expected: 405 });
-  assert.equal(method.response.headers.get("allow"), "GET, DELETE");
+  const method = await jsonRequest(goURL, "/api/models/tiny-fixture-onnx", { method: "PATCH", expected: 405 });
+  assert.equal(method.response.headers.get("allow"), "GET, PUT, DELETE");
   assert.equal((await jsonRequest(goURL, "/api/tasks", { method: "POST", expected: 405 })).payload.error.code, "method_not_allowed");
 
   task = await createLoad();
@@ -599,7 +760,9 @@ async function main() {
   assert.ok(loadedView.runtime.model_instance_id, "加载后必须包含实例 ID");
   assert.equal(loadedView.runtime.worker_version, "fixture-1.0");
   const instanceID = loadedView.runtime.model_instance_id;
-  console.log("通过: fixture worker 加载和 RuntimeView ready。");
+  const loadedEdit = await jsonRequest(goURL, "/api/models/tiny-fixture-onnx", { method: "PUT", body: loadedView.manifest, expected: 409 });
+  assert.equal(loadedEdit.payload.error.code, "model_loaded");
+  console.log("通过: fixture worker 加载、RuntimeView ready 和已加载模型配置保护。");
 
   const wav = makeWAV();
   const firstInfer = await transcribe(goURL, wav);
@@ -726,6 +889,10 @@ async function main() {
   assertPublicChatChunks(secondChat.chunks, llmInstance, secondChat.response);
   console.log("通过: tiny GGUF 下载、独立 fixture llama-server 加载、两次同实例公开 SSE 和首空 content 帧。");
 
+  await verifyAudioStreamCredit(goURL, llmInstance);
+  await verifyAudioStreamCancelAndRecovery(goURL, llmInstance);
+  console.log("通过: omniruntime.v1 WebSocket、Credit 背压恢复、取消收敛和同实例槽复用。");
+
   for (const test of [
     { name: "缺省 stream", raw: `{"model":"tiny-llm-fixture-gguf","messages":[{"role":"user","content":"hello"}]}`, status: 422, code: "capability_unsupported" },
     { name: "false stream", raw: `{"model":"tiny-llm-fixture-gguf","messages":[{"role":"user","content":"hello"}],"stream":false}`, status: 422, code: "capability_unsupported" },
@@ -779,11 +946,60 @@ async function main() {
   console.log("通过: GGUF LLM 卸载、进程回收和删除。");
 
   await startWeb();
-  for (const [route, text] of [["/", "我的模型"], ["/tasks", "任务"], ["/playground", "Playground"], ["/playground", "语音合成"]]) {
+  for (const [route, text] of [["/", "我的模型"], ["/", "添加模型"], ["/", "调用 API"], ["/tasks", "任务"], ["/playground", "Playground"], ["/playground", "语音合成"]]) {
     const response = await fetch(`${webURL}${route}`);
     assert.equal(response.status, 200);
     assert.match(await response.text(), new RegExp(text));
   }
+  const customManifest = structuredClone(initialModels.find((model) => model.manifest.id === "tiny-fixture-onnx").manifest);
+  customManifest.id = "custom-fixture-onnx";
+  customManifest.name = "Custom fixture";
+  const customCreated = await jsonRequest(webURL, "/api/models", { method: "POST", body: customManifest, expected: 201 });
+  assert.equal(customCreated.payload.manifest.id, customManifest.id);
+  await jsonRequest(webURL, "/api/models", { method: "POST", body: customManifest, expected: 409 });
+  customManifest.name = "Custom fixture updated";
+  customManifest.defaults = { provider: "cpu", custom_setting: 7 };
+  const customUpdated = await jsonRequest(webURL, `/api/models/${customManifest.id}`, { method: "PUT", body: customManifest });
+  assert.equal(customUpdated.payload.manifest.name, customManifest.name);
+  const persistedCustom = JSON.parse(await readFile(path.join(options["manifest-dir"], `${customManifest.id}.json`), "utf8"));
+  assert.equal(persistedCustom.name, customManifest.name);
+  assert.equal(persistedCustom.defaults.custom_setting, 7);
+  console.log("通过: standalone 同源创建/更新模型配置、重复 ID 拒绝和 manifest 原子落盘。");
+  const imported = await jsonRequest(webURL, "/api/models/import", {
+    method: "POST", body: { url: `${upstreamURL}/fixture/imported` }, expected: 201,
+  });
+  assert.equal(imported.payload.manifest.id, "imported-q4_k_m-gguf");
+  assert.equal(imported.payload.manifest.files[0], "imported-Q4_K_M.gguf");
+  assert.equal(imported.payload.manifest.source.revision, "0123456789abcdef0123456789abcdef01234567");
+  const persistedImport = JSON.parse(await readFile(path.join(options["manifest-dir"], "imported-q4_k_m-gguf.json"), "utf8"));
+  assert.equal(persistedImport.file_integrity["imported-Q4_K_M.gguf"].sha256.length, 64);
+  const importedONNX = await jsonRequest(webURL, "/api/models/import", {
+    method: "POST", body: { url: `${upstreamURL}/fixture/sense-voice-onnx` }, expected: 201,
+  });
+  assert.equal(importedONNX.payload.manifest.id, "sense-voice-onnx");
+  assert.equal(importedONNX.payload.manifest.runtime, "onnx");
+  assert.equal(importedONNX.payload.manifest.capability, "asr");
+  assert.deepEqual(importedONNX.payload.manifest.files, ["model.int8.onnx", "tokens.txt"]);
+  assert.equal(
+    importedONNX.payload.manifest.file_integrity["tokens.txt"].sha256,
+    createHash("sha256").update("tiny sense voice tokens\n").digest("hex"),
+  );
+  const importedMLX = await jsonRequest(webURL, "/api/models/import", {
+    method: "POST", body: { url: `${upstreamURL}/fixture/imported-voxcpm2-8bit` }, expected: 201,
+  });
+  assert.equal(importedMLX.payload.manifest.id, "imported-voxcpm2-8bit-mlx");
+  assert.equal(importedMLX.payload.manifest.runtime, "mlx");
+  assert.equal(importedMLX.payload.manifest.capability, "tts");
+  assert.equal(importedMLX.payload.manifest.files.length, 5);
+  assert.equal(
+    importedMLX.payload.manifest.file_integrity["config.json"].sha256,
+    createHash("sha256").update('{"model_type":"voxcpm2"}\n').digest("hex"),
+  );
+  const unsupportedImport = await jsonRequest(webURL, "/api/models/import", {
+    method: "POST", body: { url: "https://example.com/org/model" }, expected: 422,
+  });
+  assert.equal(unsupportedImport.payload.error.code, "capability_unsupported");
+  console.log("通过: standalone GGUF/ONNX/MLX 地址识别、量化与布局选择、辅助文件 SHA-256 计算和不支持信息反馈。");
   assert.equal((await getModel(webURL)).status, "not_downloaded");
   const webEvents = await new SSEClient(webURL).open();
   task = await createDownload(webURL);
@@ -868,7 +1084,7 @@ async function readDirSafe(dir) {
 
 try {
   await main();
-  console.log("阶段 2/3/4/5/6 真实本地集成验收全部通过。未运行真实 ASR、TTS 或 LLM。");
+  console.log("阶段 2/3/4/5/6/7 真实本地集成验收全部通过。未运行真实 ASR、TTS 或 LLM。");
 } finally {
   await stopWeb();
   await stopGo("SIGKILL");

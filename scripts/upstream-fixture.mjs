@@ -8,6 +8,13 @@ const files = new Map([
   ["alpha.bin", Buffer.alloc(64 * 1024).map((_, index) => index % 251)],
   ["nested/beta.txt", Buffer.from("OmniRuntime small local upstream fixture\n", "utf8")],
   ["tiny.gguf", Buffer.from("OmniRuntime tiny local GGUF transport fixture\n", "utf8")],
+  ["model.int8.onnx", Buffer.from("OmniRuntime tiny local ONNX metadata fixture\n", "utf8")],
+  ["tokens.txt", Buffer.from("tiny sense voice tokens\n", "utf8")],
+  ["model.safetensors", Buffer.from("OmniRuntime tiny local MLX metadata fixture\n", "utf8")],
+  ["config.json", Buffer.from('{"model_type":"voxcpm2"}\n', "utf8")],
+  ["special_tokens_map.json", Buffer.from("{}\n", "utf8")],
+  ["tokenizer.json", Buffer.from('{"version":"1.0"}\n', "utf8")],
+  ["tokenizer_config.json", Buffer.from("{}\n", "utf8")],
 ]);
 
 const args = process.argv.slice(2);
@@ -116,11 +123,11 @@ async function readJSON(request) {
 }
 
 function upstreamPath(urlPath) {
-  const huggingFacePrefix = "/fixture/tiny-model/resolve/";
-  const modelScopePrefix = "/models/fixture/tiny-model/resolve/";
-  for (const prefix of [huggingFacePrefix, modelScopePrefix]) {
-    if (urlPath.startsWith(`${prefix}${revision}/`)) {
-      return urlPath.slice(`${prefix}${revision}/`.length);
+  for (const repository of ["tiny-model", "imported", "sense-voice-onnx", "imported-voxcpm2-8bit"]) {
+    for (const prefix of [`/fixture/${repository}/resolve/`, `/models/fixture/${repository}/resolve/`]) {
+      if (urlPath.startsWith(`${prefix}${revision}/`)) {
+        return urlPath.slice(`${prefix}${revision}/`.length);
+      }
     }
   }
   return null;
@@ -151,6 +158,52 @@ const server = http.createServer(async (request, response) => {
       response.statusCode = 400;
       response.end(JSON.stringify({ error: error instanceof Error ? error.message : "控制请求无效" }));
     }
+    return;
+  }
+
+  if (urlPath === "/api/models/fixture/imported" && request.method === "GET") {
+    const content = files.get("tiny.gguf");
+    response.setHeader("Content-Type", "application/json");
+    response.end(JSON.stringify({
+      id: "fixture/imported",
+      sha: revision,
+      cardData: { license: "mit" },
+      siblings: [{
+        rfilename: "imported-Q4_K_M.gguf",
+        size: content.length,
+        lfs: { size: content.length, sha256: createHash("sha256").update(content).digest("hex") },
+      }],
+    }));
+    return;
+  }
+
+  if (urlPath === "/api/models/fixture/sense-voice-onnx" && request.method === "GET") {
+    const weight = files.get("model.int8.onnx");
+    const tokens = files.get("tokens.txt");
+    response.setHeader("Content-Type", "application/json");
+    response.end(JSON.stringify({
+      id: "fixture/sense-voice-onnx", sha: revision, cardData: { license: "mit" },
+      siblings: [
+        { rfilename: "model.int8.onnx", size: weight.length, lfs: { size: weight.length, sha256: createHash("sha256").update(weight).digest("hex") } },
+        { rfilename: "tokens.txt", size: tokens.length },
+      ],
+    }));
+    return;
+  }
+
+  if (urlPath === "/api/models/fixture/imported-voxcpm2-8bit" && request.method === "GET") {
+    const weight = files.get("model.safetensors");
+    const siblings = [
+      { rfilename: "model.safetensors", size: weight.length, lfs: { size: weight.length, sha256: createHash("sha256").update(weight).digest("hex") } },
+    ];
+    for (const name of ["config.json", "special_tokens_map.json", "tokenizer.json", "tokenizer_config.json"]) {
+      siblings.push({ rfilename: name, size: files.get(name).length });
+    }
+    response.setHeader("Content-Type", "application/json");
+    response.end(JSON.stringify({
+      id: "fixture/imported-voxcpm2-8bit", sha: revision, pipeline_tag: "text-to-speech",
+      tags: ["mlx", "voxcpm2"], cardData: { license: "apache-2.0" }, siblings,
+    }));
     return;
   }
 

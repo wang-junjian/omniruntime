@@ -7,6 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
 
 	"github.com/wang-junjian/omniruntime/internal/artifact"
 	"github.com/wang-junjian/omniruntime/internal/download"
@@ -19,17 +22,19 @@ import (
 
 // Service owns control-plane decisions. Registry, Manager and Runtime remain state owners.
 type Service struct {
-	registry   *model.Registry
-	tasks      *task.Manager
-	runtime    *runtime.Manager
-	artifacts  *artifact.Store
-	downloader *download.Downloader
-	modelDir   string
+	registry    *model.Registry
+	tasks       *task.Manager
+	runtime     *runtime.Manager
+	artifacts   *artifact.Store
+	downloader  *download.Downloader
+	modelDir    string
+	manifestDir string
+	manifestMu  sync.Mutex
 }
 
 // New creates the composed model control service.
-func New(registry *model.Registry, tasks *task.Manager, rt *runtime.Manager, artifacts *artifact.Store, downloader *download.Downloader, modelDir string) *Service {
-	return &Service{registry: registry, tasks: tasks, runtime: rt, artifacts: artifacts, downloader: downloader, modelDir: modelDir}
+func New(registry *model.Registry, tasks *task.Manager, rt *runtime.Manager, artifacts *artifact.Store, downloader *download.Downloader, modelDir, manifestDir string) *Service {
+	return &Service{registry: registry, tasks: tasks, runtime: rt, artifacts: artifacts, downloader: downloader, modelDir: modelDir, manifestDir: manifestDir}
 }
 
 // ModelManifest returns an immutable manifest copy without reading model files.
@@ -61,8 +66,74 @@ func (s *Service) GetModel(id string) (model.ModelView, bool, error) {
 	return view, true, nil
 }
 
+// ImportModel inspects a public model repository and persists the generated manifest.
+func (s *Service) ImportModel(ctx context.Context, rawURL string) (model.ModelView, error) {
+	item, err := s.downloader.Import(ctx, rawURL)
+	if err != nil {
+		return model.ModelView{}, err
+	}
+	return s.CreateModel(item)
+}
+
+// CreateModel validates and persists a new model manifest.
+func (s *Service) CreateModel(item manifest.Manifest) (model.ModelView, error) {
+	s.manifestMu.Lock()
+	defer s.manifestMu.Unlock()
+	if err := manifest.Validate(item); err != nil {
+		return model.ModelView{}, &task.Error{Code: "invalid_request", Message: "模型配置无效：" + err.Error(), ModelID: item.ID}
+	}
+	if _, found := s.registry.Manifest(item.ID); found {
+		return model.ModelView{}, &task.Error{Code: "model_already_exists", Message: "模型 ID 已存在", ModelID: item.ID}
+	}
+	filename := filepath.Join(s.manifestDir, item.ID+".json")
+	if _, err := os.Lstat(filename); err == nil {
+		return model.ModelView{}, &task.Error{Code: "model_already_exists", Message: "同名 manifest 文件已存在", ModelID: item.ID}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return model.ModelView{}, err
+	}
+	if err := manifest.WriteFile(s.manifestDir, item); err != nil {
+		return model.ModelView{}, err
+	}
+	if !s.registry.Add(item) {
+		return model.ModelView{}, &task.Error{Code: "model_already_exists", Message: "模型 ID 已存在", ModelID: item.ID}
+	}
+	view, _, err := s.GetModel(item.ID)
+	return view, err
+}
+
+// UpdateModel replaces a model manifest while no model operation is active.
+func (s *Service) UpdateModel(id string, item manifest.Manifest) (model.ModelView, error) {
+	s.manifestMu.Lock()
+	defer s.manifestMu.Unlock()
+	if id != item.ID {
+		return model.ModelView{}, &task.Error{Code: "invalid_request", Message: "模型 ID 创建后不可修改", ModelID: id}
+	}
+	if err := manifest.Validate(item); err != nil {
+		return model.ModelView{}, &task.Error{Code: "invalid_request", Message: "模型配置无效：" + err.Error(), ModelID: id}
+	}
+	if _, found := s.registry.Manifest(id); !found {
+		return model.ModelView{}, &task.Error{Code: "model_not_found", Message: "模型不存在", ModelID: id}
+	}
+	if _, active := s.tasks.ActiveKind(id); active {
+		return model.ModelView{}, &task.Error{Code: "task_conflict", Message: "模型有正在执行的任务，完成后才能编辑配置", ModelID: id}
+	}
+	if state := s.runtime.View(id); state.Status == runtime.StatusReady || state.Status == runtime.StatusLoading || state.Status == runtime.StatusUnloading {
+		return model.ModelView{}, &task.Error{Code: "model_loaded", Message: "请先卸载模型，再编辑配置", ModelID: id}
+	}
+	if err := manifest.WriteFile(s.manifestDir, item); err != nil {
+		return model.ModelView{}, err
+	}
+	if !s.registry.Replace(id, item) {
+		return model.ModelView{}, &task.Error{Code: "model_not_found", Message: "模型不存在", ModelID: id}
+	}
+	view, _, err := s.GetModel(id)
+	return view, err
+}
+
 // CreateDownload selects an available provider and creates a durable queued task.
 func (s *Service) CreateDownload(modelID, provider string) (task.View, error) {
+	s.manifestMu.Lock()
+	defer s.manifestMu.Unlock()
 	item, found := s.registry.Manifest(modelID)
 	if !found {
 		return task.View{}, &task.Error{Code: "model_not_found", Message: "模型不存在", ModelID: modelID}
@@ -83,6 +154,8 @@ func (s *Service) CreateDownload(modelID, provider string) (task.View, error) {
 
 // CreateDelete creates an idempotent file deletion task.
 func (s *Service) CreateDelete(modelID string) (task.View, error) {
+	s.manifestMu.Lock()
+	defer s.manifestMu.Unlock()
 	if _, found := s.registry.Manifest(modelID); !found {
 		return task.View{}, &task.Error{Code: "model_not_found", Message: "模型不存在", ModelID: modelID}
 	}
@@ -96,12 +169,14 @@ type LoadRequest struct {
 
 // CreateLoad validates files and creates a load task.
 func (s *Service) CreateLoad(modelID string, request LoadRequest) (task.View, error) {
+	s.manifestMu.Lock()
+	defer s.manifestMu.Unlock()
 	item, found := s.registry.Manifest(modelID)
 	if !found {
 		return task.View{}, &task.Error{Code: "model_not_found", Message: "模型不存在", ModelID: modelID}
 	}
 	supportedONNX := (item.Capability == manifest.CapabilityASR || item.Capability == manifest.CapabilityTTS) && item.Runtime == manifest.RuntimeONNX
-	supportedGGUF := item.Capability == manifest.CapabilityLLM && item.Runtime == manifest.RuntimeGGUF && item.Layout == "gguf-single-file"
+	supportedGGUF := item.Capability == manifest.CapabilityLLM && item.Runtime == manifest.RuntimeGGUF && (item.Layout == manifest.LayoutGGUFSingleFile || item.Layout == manifest.LayoutGGUFMultimodal)
 	supportedMLX := item.Capability == manifest.CapabilityTTS && item.Runtime == manifest.RuntimeMLX && item.Layout == "mlx-voxcpm2"
 	if !supportedONNX && !supportedGGUF && !supportedMLX {
 		return task.View{}, &task.Error{Code: "capability_unsupported", Message: "该模型不是受支持的 ONNX ASR/TTS、GGUF LLM 或 MLX TTS 模型", ModelID: modelID}
@@ -126,6 +201,8 @@ func (s *Service) CreateLoad(modelID string, request LoadRequest) (task.View, er
 
 // CreateUnload creates an idempotent unload task.
 func (s *Service) CreateUnload(modelID string) (task.View, error) {
+	s.manifestMu.Lock()
+	defer s.manifestMu.Unlock()
 	if _, found := s.registry.Manifest(modelID); !found {
 		return task.View{}, &task.Error{Code: "model_not_found", Message: "模型不存在", ModelID: modelID}
 	}

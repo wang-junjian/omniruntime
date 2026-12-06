@@ -1,0 +1,966 @@
+<!DOCTYPE html>
+<!--
+  ════════════════════════════════════════════════════════════════════════════
+  ai-research-doc · 骨架模板（风格唯一来源）
+  ════════════════════════════════════════════════════════════════════════════
+  用法：不要手抄本文件。用 scripts/build_doc.py 从这里读骨架：
+      python3 scripts/build_doc.py out.html --title "..." --kicker "..." \
+              --lead "..." --date 2026-12-04 --sections ch01.html ch02.html
+  或（不想用脚本时）复制本文件，把 main 里那个「章节占位标记」逐段替换为章节内容。
+  ⚠ 骨架正文里那个占位标记必须恰好出现 1 次 —— 注释里也不要再写它，
+    否则字符串替换会命中多次、成品内容静默翻倍（build_doc.py 会断言拦截）。
+
+  三条铁律：
+    1. 只用本文件已定义的 class，不要自造类名。自造类名 = 风格漂移。
+    2. 只用 :root 里已定义的 CSS 变量取色，SVG 里 fill/stroke 显式写 hex
+       （hex 必须来自 references/html-contract.md 的配色表）。
+    3. 零外部依赖：不引 CDN 字体 / 图标库 / 图表库 / 图片外链。
+       字体走系统栈，图表手写 SVG，位图必须 base64 内嵌。
+  ════════════════════════════════════════════════════════════════════════════
+-->
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OmniRuntime 端侧模型选型清单（2026-12）</title>
+<meta name="description" content="本项目 2026 年真正能开箱即用的模型只有三类，其余都卡在运行时版本或接口形状上。这份清单按接入代价分三档，给出 30 余款候选的体积、许可、接入形态与主要限制。">
+<style>
+/* ═══════════════ 1. 设计令牌（唯一取色来源） ═══════════════ */
+:root{
+  /* 纸面与文字三级灰阶 —— 全部 ≥3.0 对比度（纸白底 #FBFAF7） */
+  --paper:#FBFAF7;      /* 页面底色 */
+  --card:#FFFFFF;       /* 卡片底色 */
+  --ink:#16181D;        /* ≈9.9  正文 / 标题 */
+  --ink2:#333941;       /* ≈4.2  导语 / 表头 / 图注强调 */
+  --ink3:#4A505A;       /* ≈3.0  图注 / meta / 来源 / 坐标轴标签 */
+  /* 线条 */
+  --line:#E3DFD6;       /* 常规描边 */
+  --line2:#EFEBE2;      /* 表格斑马纹 / 浅分隔 */
+  /* 语义色：原色只用于色块 / 底纹 / 描边 */
+  --amber:#B45309;  --green:#2E7D32;  --blue:#2F6FB0;
+  --teal:#0F766E;   --purple:#6D3FB5; --red:#B3261E;
+  /* 语义色的「文字版」：凡当文字用一律用 -t，确保小字 ≥3.0 */
+  --amber-t:#8F3F06; --green-t:#1B5820; --blue-t:#1F5288;
+  --teal-t:#0A5750;  --purple-t:#5A3099; --red-t:#8E1C16;
+  /* 语义浅底（airiness 靠浅底纹获得，不靠把字冲淡） */
+  --amberbg:#FBF1E4; --greenbg:#EAF4EA; --bluebg:#E9F1F9;
+  --tealbg:#E6F2F1;  --purplebg:#F0EAF9; --redbg:#FBEAE8;
+  /* 语义浅底的配套描边（= 浅底色压暗一档） */
+  --amberline:#EBD9BF; --greenline:#CFE3CF; --blueline:#CBDCEE;
+  --tealline:#C6DFDC;  --purpleline:#DCCEEF; --redline:#F0CFCB;
+  /* 尺度 */
+  --maxw:1060px; --radius:10px; --gap:24px;
+}
+
+/* ═══════════════ 2. 基础排版 ═══════════════ */
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{
+  margin:0; background:var(--paper); color:var(--ink);
+  font:16px/1.75 -apple-system,BlinkMacSystemFont,"Inter","Segoe UI",
+       "PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+  /* 全局兜底：防止长 token 撑破页面（坑 #12） */
+  overflow-wrap:break-word;
+}
+.wrap{max-width:var(--maxw); margin:0 auto; padding:0 24px}
+h1,h2,h3,h4{line-height:1.35; margin:0 0 .5em; font-weight:650; letter-spacing:-.01em}
+h1{font-size:34px}
+h2{font-size:25px}
+h3{font-size:19px}
+h4{font-size:16px}
+p{margin:0 0 1em}
+a{color:var(--blue-t); text-decoration:none; border-bottom:1px solid var(--line)}
+a:hover{border-bottom-color:var(--blue-t)}
+strong{font-weight:650}
+ul,ol{margin:0 0 1em; padding-left:1.4em}
+li{margin:.3em 0}
+hr{border:0; border-top:1px solid var(--line); margin:32px 0}
+
+/* 行内代码 / 代码块：绝不加 white-space:nowrap（坑 #12） */
+code{
+  font:14px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  background:var(--line2); padding:1px 5px; border-radius:4px;
+  overflow-wrap:anywhere;
+}
+pre{
+  background:var(--card); border:1px solid var(--line); border-radius:var(--radius);
+  padding:14px 16px; overflow-x:auto; margin:0 0 1em;
+}
+pre code{background:none; padding:0; font-size:13.5px; line-height:1.65}
+
+/* ═══════════════ 3. 页首（hero） ═══════════════ */
+header.hero{padding:64px 0 36px; border-bottom:1px solid var(--line)}
+.kicker{
+  font-size:12.5px; letter-spacing:.14em; text-transform:uppercase;
+  color:var(--amber-t); font-weight:650; margin:0 0 14px;
+}
+header.hero h1{margin:0 0 16px; max-width:22em}
+.lead{font-size:18px; color:var(--ink2); margin:0 0 20px; max-width:44em}
+.meta{font-size:13px; color:var(--ink3); display:flex; flex-wrap:wrap; gap:6px 18px}
+.meta span::before{content:"·"; margin-right:18px; color:var(--line)}
+.meta span:first-child::before{content:none; margin:0}
+
+/* ═══════════════ 4. 粘性目录 ═══════════════ */
+nav{
+  position:sticky; top:0; z-index:20;
+  background:rgba(251,250,247,.92); backdrop-filter:saturate(1.4) blur(8px);
+  border-bottom:1px solid var(--line);
+}
+nav .wrap{display:flex; gap:4px; overflow-x:auto; padding-top:8px; padding-bottom:8px}
+nav a{
+  flex:0 0 auto; font-size:13.5px; color:var(--ink2);
+  padding:5px 10px; border-radius:6px; border:0; white-space:nowrap;
+}
+nav a:hover{background:var(--line2); color:var(--ink)}
+/* 锚点跳转留白：否则标题被粘性导航压住（坑 #15） */
+section{scroll-margin-top:24px}
+
+/* ═══════════════ 5. 章节 ═══════════════ */
+main{padding:8px 0 72px}
+section{padding:60px 0 0}
+section>h2{display:flex; align-items:baseline; gap:12px; margin-bottom:20px}
+section>h2 .num{
+  font-size:13px; font-weight:700; letter-spacing:.06em;
+  color:var(--amber-t); flex:0 0 auto;
+}
+.sub{font-size:14.5px; color:var(--ink3); margin:-10px 0 22px}
+
+/* ═══════════════ 6. 卡片与栅格（子项必须 min-width:0，坑 #10） ═══════════════ */
+.card{
+  background:var(--card); border:1px solid var(--line); border-radius:var(--radius);
+  padding:20px 22px; margin:0 0 var(--gap); min-width:0;
+}
+.card>h3,.card>h4{margin-top:0}
+.card>:last-child{margin-bottom:0}
+.grid2,.grid3{display:grid; gap:var(--gap); margin:0 0 var(--gap)}
+.grid2{grid-template-columns:repeat(2,minmax(0,1fr))}
+.grid3{grid-template-columns:repeat(3,minmax(0,1fr))}
+.grid2>*,.grid3>*,.axis>div{min-width:0}
+@media(max-width:860px){ .grid2,.grid3{grid-template-columns:minmax(0,1fr)} }
+
+/* 语义底纹卡片：底色用 *bg，描边用 *line，标题文字用 *-t */
+.card.amber{background:var(--amberbg); border-color:var(--amberline)}
+.card.green{background:var(--greenbg); border-color:var(--greenline)}
+.card.blue{background:var(--bluebg);  border-color:var(--blueline)}
+.card.teal{background:var(--tealbg);  border-color:var(--tealline)}
+.card.purple{background:var(--purplebg); border-color:var(--purpleline)}
+.card.red{background:var(--redbg);   border-color:var(--redline)}
+.card.amber h3,.card.amber h4{color:var(--amber-t)}
+.card.green h3,.card.green h4{color:var(--green-t)}
+.card.blue h3,.card.blue h4{color:var(--blue-t)}
+.card.teal h3,.card.teal h4{color:var(--teal-t)}
+.card.purple h3,.card.purple h4{color:var(--purple-t)}
+.card.red h3,.card.red h4{color:var(--red-t)}
+
+/* 结论框（每章末尾的判断） */
+.verdict{
+  border-left:3px solid var(--amber); background:var(--amberbg);
+  border-radius:0 var(--radius) var(--radius) 0;
+  padding:16px 20px; margin:20px 0 0;
+}
+.verdict h4{color:var(--amber-t); margin:0 0 6px; font-size:15px}
+.verdict p:last-child{margin-bottom:0}
+
+/* 提示框（中性） */
+.callout{
+  border:1px dashed var(--line); border-radius:var(--radius);
+  padding:14px 18px; margin:0 0 var(--gap); color:var(--ink2); font-size:15px;
+}
+.callout>:last-child{margin-bottom:0}
+
+/* ═══════════════ 7. 数据元件 ═══════════════ */
+.stat{display:flex; flex-direction:column; gap:2px; min-width:0}
+.stat .v{font-size:30px; font-weight:700; line-height:1.15; color:var(--ink)}
+.stat .u{font-size:12.5px; color:var(--ink3)}
+.tag,.pill{
+  display:inline-block; font-size:11.5px; font-weight:600; line-height:1;
+  padding:4px 8px; border-radius:999px; margin:0 4px 4px 0;
+  background:var(--line2); color:var(--ink2);
+}
+.tag.amber{background:var(--amberbg); color:var(--amber-t)}
+.tag.green{background:var(--greenbg); color:var(--green-t)}
+.tag.blue{background:var(--bluebg);  color:var(--blue-t)}
+.tag.teal{background:var(--tealbg);  color:var(--teal-t)}
+.tag.purple{background:var(--purplebg); color:var(--purple-t)}
+.tag.red{background:var(--redbg);   color:var(--red-t)}
+
+/* 键值表（紧凑事实列表） */
+.kv{display:grid; grid-template-columns:auto 1fr; gap:6px 16px; margin:0 0 1em; font-size:15px}
+.kv dt{color:var(--ink3); white-space:nowrap}
+.kv dd{margin:0; min-width:0}
+
+/* 步骤条（上手路径 / 落地顺序） */
+.steps{list-style:none; padding:0; margin:0 0 var(--gap); counter-reset:st}
+.steps>li{
+  position:relative; padding:0 0 18px 38px; margin:0;
+  border-left:1px solid var(--line); counter-increment:st;
+}
+.steps>li:last-child{border-left-color:transparent; padding-bottom:0}
+.steps>li::before{
+  content:counter(st); position:absolute; left:-13px; top:0;
+  width:26px; height:26px; border-radius:50%;
+  background:var(--card); border:1px solid var(--line);
+  color:var(--amber-t); font-size:12.5px; font-weight:700;
+  display:flex; align-items:center; justify-content:center;
+}
+.steps>li>b{display:block; margin-bottom:2px}
+
+/* ═══════════════ 8. 表格 ═══════════════ */
+.tw{overflow-x:auto; margin:0 0 var(--gap)}   /* 表内横向滚动是设计内的 */
+table{width:100%; border-collapse:collapse; font-size:14.5px; background:var(--card)}
+caption{caption-side:top; text-align:left; font-size:13px; color:var(--ink3); padding-bottom:8px}
+th,td{padding:9px 12px; text-align:left; border-bottom:1px solid var(--line); vertical-align:top}
+thead th{
+  font-size:12.5px; letter-spacing:.04em; color:var(--ink2);
+  border-bottom:1.5px solid var(--ink3); white-space:nowrap;
+}
+tbody tr:nth-child(even){background:var(--line2)}
+td.num,th.num{text-align:right; font-variant-numeric:tabular-nums}
+/* 窄屏：表格转块级横向滚动，绝不允许撑破页面（坑 #10 / [C]） */
+@media(max-width:760px){ table{display:block; overflow-x:auto} }
+
+/* ═══════════════ 9. 图表（手写 SVG） ═══════════════ */
+figure{margin:0 0 32px; min-width:0}
+.fig-box{
+  background:var(--card); border:1px solid var(--line); border-radius:var(--radius);
+  padding:16px; overflow-x:auto; min-width:0;
+}
+.fig-box svg{display:block; width:100%; height:auto; min-width:600px}
+figcaption{font-size:13px; color:var(--ink3); margin-top:10px; line-height:1.6}
+figcaption b{color:var(--ink2); font-weight:650}
+/* 位图（仅在无法用 SVG 表达时使用，必须 base64 内嵌） */
+figure img{display:block; max-width:100%; height:auto; border-radius:6px; margin:0 auto}
+
+/* ═══════════════ 10. 来源与页脚 ═══════════════ */
+.src{font-size:13px; color:var(--ink3); margin:6px 0 0}
+.src a{color:var(--ink3); border-bottom-color:var(--line)}
+ol.refs{font-size:13.5px; color:var(--ink2); padding-left:1.6em}
+ol.refs li{margin:.45em 0}
+ol.refs .t{color:var(--ink3)}
+footer{
+  border-top:1px solid var(--line); padding:28px 0 56px;
+  font-size:13px; color:var(--ink3);
+}
+footer .wrap{display:flex; flex-wrap:wrap; gap:8px 24px; justify-content:space-between}
+footer .copy{white-space:nowrap}   /* 版权行不折行，避免「© 2026」与主体被拆开 */
+
+/* ═══════════════ 11. 打印 ═══════════════ */
+@media print{
+  nav{display:none}
+  section{padding-top:28px; break-inside:avoid}
+  figure,.card,.verdict{break-inside:avoid}
+  body{background:#fff}
+}
+</style>
+</head>
+<body>
+
+<header class="hero">
+  <div class="wrap">
+    <p class="kicker">模型选型</p>
+    <h1>OmniRuntime 端侧模型选型清单（2026-12）</h1>
+    <p class="lead">本项目 2026 年真正能开箱即用的模型只有三类，其余都卡在运行时版本或接口形状上。这份清单按接入代价分三档，给出 30 余款候选的体积、许可、接入形态与主要限制。</p>
+    <div class="meta">
+      <span>2026-12-06</span>
+      <span>军舰</span>
+      <span>端侧模型 · 选型与落地</span>
+      <span>单文件 HTML · 零外部依赖</span>
+    </div>
+  </div>
+</header>
+
+<nav>
+  <div class="wrap">
+    <!-- 目录项由 build_doc.py 从各章节的 data-nav 自动生成；手写时按需增删 -->
+    <!--NAV_START-->
+    <a href="#s01">01 摘要</a>
+    <a href="#s02">02 约束与假设</a>
+    <a href="#s03">03 版本闸门</a>
+    <a href="#s04">04 文本 LLM</a>
+    <a href="#s05">05 视觉</a>
+    <a href="#s06">06 语音识别</a>
+    <a href="#s07">07 语音合成</a>
+    <a href="#s08">08 前后处理</a>
+    <a href="#s09">09 分档与顺序</a>
+    <a href="#s10">10 许可与风险</a>
+    <a href="#s11">11 参考来源</a>
+    <!--NAV_END-->
+  </div>
+</nav>
+
+<main>
+<div class="wrap">
+
+<section id="s01" data-nav="摘要">
+  <h2><span class="num">01</span>摘要</h2>
+  <p class="sub">一页读完的选型结论，以及为什么不能只看模型榜单。</p>
+
+  <p>本项目要选的不是「最强的端侧模型」，而是「<strong>能被当前运行时真实加载、且许可证干净</strong>的模型」。按这两条筛完，2026 年 12 月可落地的候选比榜单上少得多，但够用。</p>
+
+  <div class="grid3">
+    <div class="card"><div class="stat"><span class="v">3 类</span><span class="u">可改 manifest 即接入</span></div></div>
+    <div class="card"><div class="stat"><span class="v">3 处</span><span class="u">需改代码的架构缺口</span></div></div>
+    <div class="card"><div class="stat"><span class="v">≈40 GB</span><span class="u">单机常驻建议上限</span></div></div>
+  </div>
+
+  <p>五条判断，按重要性排序：</p>
+  <ol>
+    <li><strong>真正的闸门是运行时版本，不是模型可得性。</strong>项目固定的 llama.cpp b13007 早于 Gemma 4（2026-04-02 首日支持）、Qwen3.5 的 Gated DeltaNet（2026 年上半年适配）与 MTP 投机解码（2026-05-16 合入）以及 Qwen3.8（2026-08）。不升级 llama.cpp，2026 年的主力文本模型一个都跑不起来。</li>
+    <li><strong>语音侧是最划算的一层。</strong>Kokoro v1.1 与现有 v1.0 同引擎同布局，只换 manifest 与 voices 映射；SenseVoice 的同构替换零代码；Qwen3-ASR 需要在 worker 增加一条 recognizer 分支，但用 942 MB 换 30 种语言 + 22 种中文方言，性价比最高。</li>
+    <li><strong>视觉与全模态当前「架构不具备」，不是「没选到模型」。</strong>GGUF 加载器只接受 <code>gguf-single-file</code>（恰好 1 个 .gguf、无 mmproj），chat 接口只接受文本 content，artifact 也只有音频通道。接 Gemma 4 多模态或 Qwen3.8-27B 视觉需要三处代码改造。</li>
+    <li><strong>M2 Max 64 GB 的舒适区是 18 GB 级模型。</strong>27B Q4（约 18.5 GB）与 Gemma 4 26B-A4B（约 18 GB）是甜点；Qwen3.6-35B-A3B（约 24 GB）可用但余量小；再往上要牺牲速度或上下文。</li>
+    <li><strong>许可证的坑集中在 TTS，且与「开源」无关。</strong>IndexTTS-2.5 是 bilibili 自有许可而非 Apache；Piper 新库是 GPL-3.0；F5-TTS、ChatTTS、XTTS-v2 的权重不可商用。可放心商用的是 Kokoro、Qwen3-TTS、CosyVoice 3、VoxCPM2、ZipVoice、MeloTTS。</li>
+  </ol>
+
+  <div class="verdict">
+    <h4>本章判断</h4>
+    <p>先做一次 llama.cpp 升级与 CI 版本钉死，把「模型能不能跑」从猜测变成事实；再按「语音 → 文本 → 视觉」的顺序接入。反过来先上视觉模型，会在 mmproj 与多模态 messages 两处同时卡住。</p>
+  </div>
+</section>
+
+<section id="s02" data-nav="约束与假设">
+  <h2><span class="num">02</span>约束与假设</h2>
+  <p class="sub">哪些是项目写死的，哪些是我替你假设的，哪些还没核实。</p>
+
+  <p>项目目标不是「跑分最高的本机模型」，而是<strong>把不同引擎、不同开源模型统一成一套稳定、可组合的 AI 能力接口</strong>。因此选型的第一道筛子是「能否被现有三个引擎真实加载」，第二道才是能力与体积。以下约束来自 <code>docs/design.md</code>、<code>CLAUDE.md</code>、manifest 校验器与本机验收记录。</p>
+
+  <div class="tw">
+    <table>
+      <caption>项目硬约束及其对选型的直接后果</caption>
+      <thead><tr><th>约束</th><th>当前实现</th><th>对选型的后果</th></tr></thead>
+      <tbody>
+        <tr><td>推理引擎</td><td>仅 ONNX / GGUF / MLX</td><td>只有 PyTorch 权重的模型必须先有现成转换产物，项目不做格式转换</td></tr>
+        <tr><td>运行侧依赖</td><td>禁止 PyTorch / CUDA</td><td>官方实现依赖 CUDA 的 TTS（Qwen3-TTS、IndexTTS）只能用社区 MLX/ONNX 版</td></tr>
+        <tr><td>GGUF 布局</td><td>只认 <code>gguf-single-file</code>：恰好 1 个 .gguf</td><td>带视觉/音频投影（mmproj）的多模态 GGUF <strong>无法加载</strong></td></tr>
+        <tr><td>chat 接口</td><td>1—64 条纯文本消息，显式 <code>stream:true</code></td><td>图像、音频、工具调用均返回 <code>capability_unsupported</code></td></tr>
+        <tr><td>并发模型</td><td>每实例 1 个执行槽（<code>max_concurrency=1</code>）</td><td>选型优先看单流 tokens/s，而不是批吞吐</td></tr>
+        <tr><td>manifest 真实性</td><td>size 与 SHA-256 全量校验、固定 revision</td><td>没有可校验固定版本的模型不能进正式目录</td></tr>
+        <tr><td>平台</td><td>macOS arm64 优先，默认仅监听 127.0.0.1</td><td>无 CUDA/NPU 路线；MLX 是唯一 GPU 加速路径</td></tr>
+        <tr><td>本机硬件</td><td>Apple M2 Max，12 核，64 GB 统一内存</td><td>模型权重与 KV cache 共享同一 64 GB，需给系统与 Web 留 4—8 GB</td></tr>
+        <tr><td>模型来源</td><td>Hugging Face + ModelScope</td><td>本次核实时 HF 直连与 hf-mirror 均不可达，ModelScope 可达</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>先列假设，再看清单</h3>
+  <p>以下假设未被项目文档明确写出，但在清单里被我当作筛选条件使用；如果与你实际目标不符，清单的推荐顺序要相应调整。</p>
+
+  <div class="tw">
+    <table>
+      <thead><tr><th>编号</th><th>假设</th><th>若假设不成立的影响</th></tr></thead>
+      <tbody>
+        <tr><td class="num">A1</td><td>目标仍是「本机单用户 + OpenAI 兼容接口」，不是多租户服务</td><td>若要做多用户，单执行槽与大模型选型都不成立，需转向 vLLM/SGLang</td></tr>
+        <tr><td class="num">A2</td><td>视觉、全模态属于「后续扩展」，不在当前阶段验收范围</td><td>若视觉是刚需，必须先做 §05 列出的两处代码改造</td></tr>
+        <tr><td class="num">A3</td><td>许可证需支持商用，且不接受「月活/营收超阈值再授权」的附加条款</td><td>若纯研究用途，IndexTTS-2.5、FireRedTTS3 可解锁，TTS 质量上限更高</td></tr>
+        <tr><td class="num">A4</td><td>模型权重必须能在中国大陆网络稳定获取（HF 不稳时可退 ModelScope）</td><td>若 HF 可用，Kokoro v1.1、部分 GGUF 镜像的选择会更多</td></tr>
+        <tr><td class="num">A5</td><td>只评估「已有现成 GGUF / ONNX / MLX 产物」的模型，不评估需自行导出的权重</td><td>若愿意自建转换流水线，候选池可扩大一倍</td></tr>
+        <tr><td class="num">A6</td><td>性能数字用于「量级判断」，不是本机基准；本机实测以 Playground 为准</td><td>若需要精确基线，需按 §09 的验收步骤逐模型实测</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="callout">
+    <p><strong>已标注的不确定项：</strong>① Gemma 4 12B 的具体发布时间与规格来自二手来源（Google 官方文档只列 E2B/E4B/26B-A4B/31B）；② MiniCPM-V 4.6 的权重许可未逐条核对；③ dots.ocr 的参数规模与许可证在不同信源间冲突（1.7B/Apache 与 3B/MIT）；④ Kokoro v1.1 在本次核实网络下无法从 ModelScope 获取；⑤ Qwen4 已被 llama.cpp 预支持，但权重尚未公开，本清单不纳入。</p>
+  </div>
+
+  <div class="verdict">
+    <h4>本章判断</h4>
+    <p>把「引擎可加载性」当成第一筛选条件，会砍掉榜单上一大半模型，但留下的是能真正写进 manifest、跑通验收的部分。这正是本项目与其他「本地模型推荐」列表的区别。</p>
+  </div>
+</section>
+
+<section id="s03" data-nav="版本闸门">
+  <h2><span class="num">03</span>运行时版本闸门</h2>
+  <p class="sub">为什么同样的模型，别人一条命令能跑，本项目不行。</p>
+
+  <p>2026 年的开源模型几乎都换了注意力结构：Qwen3.5 起用 <strong>Gated DeltaNet + Gated Attention 的 3:1 混合布局</strong>，Gemma 4 用统一多模态塔，Qwen3.8 又在上面加了 MTP 头。llama.cpp 必须逐架构适配，而项目当前钉死的是 <strong>b13007</strong>——它早于这些架构的合入时间。</p>
+
+  <figure>
+    <div class="fig-box">
+      <svg viewBox="0 0 960 280" role="img" aria-label="图 1：2025 年 6 月至 2026 年 12 月间模型与 llama.cpp 关键节点的时间轴，绿色表示运行时能力节点，红色表示需要升级才能加载">
+        <text x="40" y="26" font-size="13" fill="#333941" font-weight="650">模型发布与运行时适配时间轴</text>
+
+        <line x1="40" y1="150" x2="920" y2="150" stroke="#E3DFD6" stroke-width="2"/>
+
+        <circle cx="50" cy="150" r="6" fill="#B45309"/>
+        <text x="50" y="116" font-size="12" fill="#8F3F06" text-anchor="start" font-weight="650">项目当前</text>
+        <text x="50" y="98" font-size="11" fill="#4A505A" text-anchor="start">llama.cpp b13007</text>
+
+        <circle cx="153" cy="150" r="6" fill="#B3261E"/>
+        <text x="153" y="182" font-size="11" fill="#8E1C16" text-anchor="middle">gpt-oss-20b</text>
+        <text x="153" y="200" font-size="10.5" fill="#4A505A" text-anchor="middle">2025-08</text>
+
+        <circle cx="433" cy="150" r="6" fill="#B3261E"/>
+        <text x="433" y="116" font-size="11" fill="#8E1C16" text-anchor="middle">Qwen3.5 家族</text>
+        <text x="433" y="98" font-size="10.5" fill="#4A505A" text-anchor="middle">2026-02 / 03</text>
+
+        <circle cx="528" cy="150" r="6" fill="#B3261E"/>
+        <text x="528" y="182" font-size="11" fill="#8E1C16" text-anchor="end">Gemma 4</text>
+        <text x="528" y="200" font-size="10.5" fill="#4A505A" text-anchor="end">2026-04-02</text>
+
+        <circle cx="573" cy="150" r="6" fill="#2E7D32"/>
+        <text x="573" y="116" font-size="11" fill="#1B5820" text-anchor="start">MTP 合入</text>
+        <text x="573" y="98" font-size="10.5" fill="#4A505A" text-anchor="start">2026-05-16</text>
+
+        <circle cx="713" cy="150" r="6" fill="#B3261E"/>
+        <text x="713" y="182" font-size="11" fill="#8E1C16" text-anchor="middle">Qwen3.8-27B</text>
+        <text x="713" y="200" font-size="10.5" fill="#4A505A" text-anchor="middle">2026-08</text>
+
+        <circle cx="853" cy="150" r="6" fill="#2E7D32"/>
+        <text x="853" y="116" font-size="11" fill="#1B5820" text-anchor="middle">GDN 重放 b12676</text>
+        <text x="853" y="98" font-size="10.5" fill="#4A505A" text-anchor="middle">2026-11</text>
+
+        <circle cx="900" cy="150" r="6" fill="#B45309"/>
+        <text x="900" y="182" font-size="11" fill="#8F3F06" text-anchor="end">本次核实</text>
+        <text x="900" y="200" font-size="10.5" fill="#4A505A" text-anchor="end">2026-12-06</text>
+
+        <line x1="40" y1="246" x2="60" y2="246" stroke="#2E7D32" stroke-width="3"/>
+        <text x="68" y="250" font-size="11" fill="#4A505A">绿：运行时能力节点</text>
+        <line x1="230" y1="246" x2="250" y2="246" stroke="#B3261E" stroke-width="3"/>
+        <text x="258" y="250" font-size="11" fill="#4A505A">红：需新 build 才能加载</text>
+        <line x1="440" y1="246" x2="460" y2="246" stroke="#B45309" stroke-width="3"/>
+        <text x="468" y="250" font-size="11" fill="#4A505A">琥珀：项目边界与本次核实时点</text>
+      </svg>
+    </div>
+    <figcaption><b>图 1 · 模型发布时间与运行时适配节点。</b>红点表示该代模型无法被 b13007 加载，必须升级 llama.cpp。时间取各项目官方发布/合并公告，精度到日或月。<span class="src">来源：Qwen 官方博客、Google AI 开发者文档、llama.cpp 提交记录，2026</span></figcaption>
+  </figure>
+
+  <div class="tw">
+    <table>
+      <caption>三个引擎的版本账：项目现值 vs 支撑目标模型所需的版本</caption>
+      <thead><tr><th>组件</th><th>项目现值</th><th>目标模型所需</th><th>缺口与动作</th></tr></thead>
+      <tbody>
+        <tr><td>llama.cpp</td><td>b13007（固定 commit）</td><td>Gemma 4 需 2026-04 后；Qwen3.5 的 GDN 需 2026 年上半年 build，MTP 加速需 2026-05-16 后；Qwen3.8 需 2026-08 后；GDN 稳定回滚建议 ≥ b12676</td><td><span class="tag red">必改</span>升级到 2026-11 之后的 build，并在 manifest 里记录最低 build 号</td></tr>
+        <tr><td>sherpa-onnx</td><td>v2.0.3 完整 shared 包</td><td>Qwen3-ASR 官方导出基线为 1.13.7；2.0.3 已覆盖</td><td><span class="tag green">够用</span>但 worker 只实现 SenseVoice 与 Kokoro 两条分支，换模型要加代码</td></tr>
+        <tr><td>MLX</td><td>mlx 0.32.4 / mlx-audio 0.6.4 / Python 3.12</td><td>Qwen3.8 的 MLX 量化要求 mlx-lm ≥ 0.32.2</td><td><span class="tag green">够用</span>mlx-lm 需新增到 venv；mlx-audio 0.6.4 已覆盖 VoxCPM2</td></tr>
+        <tr><td>Web / Go</td><td>Go 1.25、Next.js standalone</td><td>无版本依赖</td><td><span class="tag green">无</span></td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>这条闸门有两个直接推论。第一，<strong>清单里凡是 2026 年发布的模型，都必须先做一次运行时升级才能谈「开箱即用」</strong>；在那之前，只有 2025 年及更早的权重（Qwen2.5、SenseVoice、Kokoro v1.0、VoxCPM2）是真正「今天就能跑」的。第二，升级之后要立刻把 build 号写进验收脚本与 manifest，否则下一次换机器又会回到同样的坑。</p>
+
+  <div class="verdict">
+    <h4>本章判断</h4>
+    <p>先升 llama.cpp，再谈选型。升级本身是一次性成本，但不升级会让本清单 70% 的候选停留在「理论上可用」。</p>
+  </div>
+</section>
+
+<section id="s04" data-nav="文本 LLM">
+  <h2><span class="num">04</span>文本 LLM</h2>
+  <p class="sub">GGUF 与 MLX 两条路，按 64 GB 统一内存分档。</p>
+
+  <p>2026 年的文本模型已经普遍「原生多模态」——Qwen3.5/3.6/3.8 与 Gemma 4 全系都带视觉塔，文本能力只是其中一项。对本项目而言这反而是麻烦：带视觉塔的 GGUF 需要额外的 mmproj 文件，而当前加载器只接受单文件。所以下表里的「形态」一列，标的是<strong>只取文本塔时能否满足 <code>gguf-single-file</code></strong>。</p>
+
+  <div class="tw">
+    <table>
+      <caption>文本 LLM 候选（体积为 4-bit 量化、不含 KV cache；1 GB = 10³ MB）</caption>
+      <thead><tr><th>模型</th><th class="num">规模 / 激活</th><th class="num">上下文</th><th class="num">Q4 体积</th><th>许可</th><th>接入形态</th><th>定位与主要限制</th></tr></thead>
+      <tbody>
+        <tr>
+          <td><strong>Qwen3.8-27B</strong></td><td class="num">27B dense</td><td class="num">262K→1M</td><td class="num">18.5 GB</td>
+          <td>Apache-2.0</td><td>GGUF 单文件<br>MLX 4bit 15.1 GB</td>
+          <td>当前最强紧凑开源模型，原生图像/视频理解；<strong>视觉需 mmproj</strong>，纯文本 MLX 转换会砍掉视觉塔与 MTP 头</td>
+        </tr>
+        <tr>
+          <td><strong>Gemma 4 26B-A4B</strong></td><td class="num">25.2B / 3.8B</td><td class="num">256K</td><td class="num">16.8 GB</td>
+          <td>Apache-2.0</td><td>GGUF + mmproj 1.2 GB</td>
+          <td>本机甜点：生成速度接近 4B 模型，长上下文 KV 增长慢；无音频编码器</td>
+        </tr>
+        <tr>
+          <td><strong>Qwen3.6-35B-A3B</strong></td><td class="num">35B / 3B</td><td class="num">262K</td><td class="num">21.3 GB</td>
+          <td>Apache-2.0</td><td>GGUF</td>
+          <td>智能体编程与工具调用最强的一档；权重仍需全部驻留，24 GB 显存档位吃紧</td>
+        </tr>
+        <tr>
+          <td><strong>Gemma 4 12B</strong></td><td class="num">12B</td><td class="num">256K</td><td class="num">6.7 GB</td>
+          <td>Apache-2.0</td><td>GGUF（含官方 QAT）</td>
+          <td>唯一在 12B 档同时支持文本/图像/<strong>音频</strong>的模型；音频需 mmproj</td>
+        </tr>
+        <tr>
+          <td><strong>Qwen3.5-9B</strong></td><td class="num">9B</td><td class="num">256K</td><td class="num">5.7 GB</td>
+          <td>Apache-2.0</td><td>GGUF + mmproj 0.92 GB</td>
+          <td>中文主力与最低成本档；4-bit 下 32K 上下文约 7.5 GB，64 GB 机器可多实例驻留</td>
+        </tr>
+        <tr>
+          <td><strong>gemma-4-E4B</strong></td><td class="num">8B / 4.5B</td><td class="num">128K</td><td class="num">4.5 GB</td>
+          <td>Apache-2.0</td><td>GGUF（含 mmproj）</td>
+          <td>手机/边缘档，含音频输入；复杂度低于 12B，适合做常驻轻量助手</td>
+        </tr>
+        <tr>
+          <td><strong>gpt-oss-20b</strong></td><td class="num">20.9B / 3.6B</td><td class="num">128K</td><td class="num">13.8 GB</td>
+          <td>Apache-2.0</td><td>GGUF（原生 MXFP4）</td>
+          <td>推理链与函数调用强；<strong>无视觉</strong>，且必须用 harmony 模板，否则输出错乱</td>
+        </tr>
+        <tr>
+          <td><strong>Qwen3.5-4B / 2B</strong></td><td class="num">4B / 2.3B</td><td class="num">256K</td><td class="num">3.4 / 1.3 GB</td>
+          <td>Apache-2.0</td><td>GGUF / MLX</td>
+          <td>端侧与驻留成本最优；2B 在长推理任务上会陷入重复检查循环</td>
+        </tr>
+        <tr>
+          <td><strong>LFM2.5</strong></td><td class="num">1.2B 级</td><td class="num">32K 级</td><td class="num">&lt; 1 GB</td>
+          <td>需逐仓库核实</td><td>GGUF / MLX / ONNX 三格式</td>
+          <td>少见的「三引擎都有官方产物」的小模型，适合验证 worker 协议；许可需逐个确认</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>两个首选，各看一个完整档案</h3>
+
+  <div class="grid2">
+    <div class="card amber">
+      <h3>Qwen3.5-9B（最省心的文本基线）</h3>
+      <dl class="kv">
+        <dt>核心能力</dt><dd>中英混排对话、256K 长上下文、可选思考模式；带视觉塔（需 mmproj）</dd>
+        <dt>发布/更新</dt><dd>2026-02 首发，2026-03 重新量化并修复工具调用模板</dd>
+        <dt>许可</dt><dd>Apache-2.0</dd>
+        <dt>硬件</dt><dd>4-bit 约 6.5 GB 内存；M2 Max 可同时驻留 3—4 个实例</dd>
+        <dt>接入</dt><dd>llama-server + 单文件 GGUF；<strong>Ollama 不兼容</strong>（独立 mmproj）</dd>
+        <dt>获取</dt><dd>ModelScope <code>unsloth/Qwen3.5-9B-GGUF</code>；HF 同名仓库</dd>
+        <dt>活跃度</dt><dd>高热：家族月下载量百万级</dd>
+        <dt>主要限制</dt><dd>4B 以下默认关闭思考；旧 build 不识别 GDN 架构</dd>
+      </dl>
+    </div>
+    <div class="card blue">
+      <h3>Gemma 4 26B-A4B（能力上限）</h3>
+      <dl class="kv">
+        <dt>核心能力</dt><dd>256K 上下文、图像理解、可配置思考、原生函数调用；140+ 语言预训练</dd>
+        <dt>发布/更新</dt><dd>2026-04-02 发布，Apache-2.0（Gemma 系列首次）</dd>
+        <dt>许可</dt><dd>Apache-2.0</dd>
+        <dt>硬件</dt><dd>Q4_K_M 16.8 GB + mmproj 1.2 GB；建议 ≥ 32 GB 统一内存</dd>
+        <dt>接入</dt><dd>官方 GGUF <code>ggml-org/gemma-4-26B-A4B-it-GGUF</code>；4-bit 优先用 Google QAT 权重</dd>
+        <dt>获取</dt><dd>ModelScope 有 <code>ggml-org</code> 镜像；HF 同名</dd>
+        <dt>活跃度</dt><dd>高热：发布首日 llama.cpp 即支持</dd>
+        <dt>主要限制</dt><dd>MoE 权重需全部驻留（不能按 4B 算内存）；无音频塔</dd>
+      </dl>
+    </div>
+  </div>
+
+  <div class="callout">
+    <p><strong>为什么没有把「更大」的模型列进来：</strong>Qwen3.5-122B-A10B 需 70 GB 内存、397B-A17B 需 192 GB 以上，Qwen3.8-Flash 级 MoE 需 97—115 GB。它们超出 64 GB 预算，只能靠 SSD 卸载，单流速度会掉到不可交互。DeepSeek-V4.1-Flash 一类属于服务器级权重（约 200 GB 张量），明确不在端侧清单内。</p>
+  </div>
+
+  <div class="verdict">
+    <h4>本章判断</h4>
+    <p>文本侧的顺序是：先升 llama.cpp → 用 Qwen3.5-9B 打通流式与中文质量 → 再上 Gemma 4 26B-A4B 换取长上下文与多语言。Qwen3.8-27B 更强，但它的价值主要在视觉，纯文本场景性价比不如前两者。</p>
+  </div>
+</section>
+
+<section id="s05" data-nav="视觉">
+  <h2><span class="num">05</span>视觉与文档理解</h2>
+  <p class="sub">模型已经够好，卡住的是接口形状。</p>
+
+  <p>2026 年端侧视觉的进展比文本更明显：Gemma 4 把视觉做进全系，Qwen3.8-27B 用 27B 稠密参数做到小时级视频理解，OCR 专用模型则压到 0.3—1B。但对本项目来说，<strong>这一层当前一行都接不进来</strong>——不是缺模型，是缺三个接口。</p>
+
+  <div class="tw">
+    <table>
+      <caption>接入视觉所需的三处代码改造（按依赖顺序）</caption>
+      <thead><tr><th>缺口</th><th>现状</th><th>需要的最小改造</th><th>影响面</th></tr></thead>
+      <tbody>
+        <tr><td>图像输入通道</td><td>artifact 只支持 16 kHz WAV 上传与校验</td><td>新增图像 artifact：格式白名单、尺寸上限、SHA-256、UUID 目录</td><td>internal/artifact、HTTP 层</td></tr>
+        <tr><td>视觉投影加载</td><td>GGUF 只允许 1 个 .gguf，无 mmproj</td><td>新增 <code>gguf-mmproj</code> 布局：文件数组含主权重 + 投影，loader 追加 <code>--mmproj</code></td><td>manifest、internal/llama、control</td></tr>
+        <tr><td>多模态消息</td><td>chat 仅接受纯文本 content</td><td>支持 content 数组（<code>image_url</code> 指向内部 artifact），并做大小/类型校验</td><td>internal/httpapi、SSE 编码</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>三处改造里，<strong>OCR 的性价比最高</strong>：输入是图像、输出是文本，不需要改 chat 协议，只需要图像 artifact 加一个专用 worker。若只想验证视觉链路，先接 OCR 比先接通用 VLM 少改两处。</p>
+
+  <div class="tw">
+    <table>
+      <caption>视觉与文档理解候选（体积为 4-bit 或官方量化档）</caption>
+      <thead><tr><th>模型</th><th class="num">规模</th><th>核心能力</th><th>许可</th><th>形态</th><th>主要限制</th></tr></thead>
+      <tbody>
+        <tr><td><strong>Gemma 4 12B</strong></td><td class="num">12B</td><td>图像 + 音频 + 视频帧，256K</td><td>Apache-2.0</td><td>GGUF + mmproj</td><td>单塔统一多模态，文档精细解析不如专用 OCR</td></tr>
+        <tr><td><strong>Qwen3.8-27B</strong></td><td class="num">27B</td><td>原生图像/视频理解，STEM 图表与文档，小时级视频</td><td>Apache-2.0</td><td>GGUF / MLX</td><td>纯文本 MLX 转换会丢视觉塔；视觉需完整权重</td></tr>
+        <tr><td><strong>MiniCPM-V 4.6</strong></td><td class="num">1.3B</td><td>端侧图像/视频理解，ViT 内提前压缩，4×/16× 混合 token 压缩</td><td>需逐仓库核实</td><td>GGUF（Ollama 官方库）</td><td>被官方称为超过 Gemma4-E2B；许可条款未逐条核对</td></tr>
+        <tr><td><strong>PaddleOCR-VL-1.6/1.8</strong></td><td class="num">0.9B</td><td>109 语言文档转 Markdown/JSON，表格、公式、印章</td><td>Apache-2.0</td><td>GGUF（含官方版）</td><td>逐页处理，跨页合并要自己做；OmniDocBench 第一梯队</td></tr>
+        <tr><td><strong>DeepSeek-OCR 2</strong></td><td class="num">3B</td><td>页面压缩为少量视觉 token，批量扫描件转 Markdown</td><td>Apache-2.0（v2）/ MIT（v1）</td><td>Ollama / GGUF</td><td>多语言覆盖弱于 PaddleOCR；需较高显存</td></tr>
+        <tr><td><strong>GLM-OCR</strong></td><td class="num">0.9B</td><td>中文文档、JSON 字段抽取、128K 窗口</td><td>MIT</td><td>Ollama（8-bit 约 1.8 GB）</td><td>表格/公式能力有限，适合票据卡片类</td></tr>
+        <tr><td><strong>dots.ocr</strong></td><td class="num">1.7B / 3B（信源冲突）</td><td>任意文字系统、表格单元格框、阅读顺序</td><td>MIT 或 Apache-2.0（信源冲突）</td><td>需自建 runtime</td><td>参数与许可两家说法不一，接入前必须回原始仓库核对</td></tr>
+        <tr><td><strong>MiniCPM-o 4.5</strong></td><td class="num">9B</td><td>全双工全模态：视频+音频输入、文本+语音输出，可主动提醒</td><td>Apache-2.0</td><td>llama.cpp-omni</td><td>属于阶段 7 的流式管道，不是单次请求能承载</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="verdict">
+    <h4>本章判断</h4>
+    <p>视觉层本阶段只做「预留」不做「接入」：先在 manifest 与 artifact 里留出图像类型与 mmproj 布局，等文本与语音链路稳定后再一次性打通。否则会在同一阶段同时改三处接口，验收边界会失控。</p>
+  </div>
+</section>
+
+<section id="s06" data-nav="语音识别">
+  <h2><span class="num">06</span>语音识别</h2>
+  <p class="sub">从 5 种语言到 30 种语言，代价是一条 worker 分支。</p>
+
+  <p>ASR 是本项目<b>已有真实闭环</b>的一层（SenseVoice 已通过两次同实例转写验收）。升级路径也最清晰：sherpa-onnx 官方已把 Qwen3-ASR 导出为同构包，<strong>模型文件、C API、采样率约定都不变</strong>，变的是 worker 里选择哪条 recognizer 分支。</p>
+
+  <div class="tw">
+    <table>
+      <caption>ASR 候选（体积为 int8 包或官方量化档，含 tokenizer）</caption>
+      <thead><tr><th>模型</th><th class="num">规模</th><th>语言覆盖</th><th class="num">体积</th><th>许可</th><th>形态 / 现状</th><th>定位与主要限制</th></tr></thead>
+      <tbody>
+        <tr>
+          <td><strong>Qwen3-ASR-0.6B</strong></td><td class="num">0.6B</td>
+          <td>30 种语言 + 22 种中文方言，含歌词与说唱</td><td class="num">942 MB</td>
+          <td>Apache-2.0</td><td>sherpa-onnx 官方导出（2026-03-25）</td>
+          <td><span class="tag green">首选升级</span>中文方言覆盖远超现有；需 worker 增加 Qwen3-ASR 分支</td>
+        </tr>
+        <tr>
+          <td><strong>SenseVoice Small</strong></td><td class="num">0.23B</td>
+          <td>zh / en / ja / ko / yue</td><td class="num">228 MB</td>
+          <td>MIT</td><td>sherpa-onnx（<strong>已在用</strong>）</td>
+          <td><span class="tag blue">当前基线</span>本机实测 5.59 s 音频推理 73—78 ms；非流式，需应用层切段</td>
+        </tr>
+        <tr>
+          <td><strong>Qwen3-ASR-1.7B</strong></td><td class="num">1.7B</td>
+          <td>同上</td><td class="num">4.2 GB int8 / 4.5 GB fp16</td>
+          <td>Apache-2.0</td><td>sherpa-onnx（社区导出）</td>
+          <td>精度更高，但<strong>整模型 int8 会显著降质</strong>（越南语 FLEURS WER 5.9→18.3），建议 fp16 走 GPU</td>
+        </tr>
+        <tr>
+          <td><strong>Whisper large-v3-turbo</strong></td><td class="num">0.81B</td>
+          <td>99 种语言</td><td class="num">约 1.6 GB</td>
+          <td>MIT</td><td>MLX（mlx-whisper / mlx-audio）</td>
+          <td>噪声与口音鲁棒；中文标点与专名弱于 Qwen3-ASR；MLX 路径需新增 worker 类型</td>
+        </tr>
+        <tr>
+          <td><strong>Parakeet TDT 0.6B v3</strong></td><td class="num">0.6B</td>
+          <td>25 种欧洲语言</td><td class="num">约 1.2 GB</td>
+          <td>CC-BY-4.0</td><td>MLX</td>
+          <td>欧洲语言精度与速度俱佳；<strong>无中文</strong>，不适合作为主力</td>
+        </tr>
+        <tr>
+          <td><strong>VibeVoice-ASR</strong></td><td class="num">9B</td>
+          <td>多语言</td><td class="num">约 18 GB</td>
+          <td>需核实</td><td>MLX</td>
+          <td>单次 60 分钟长音频 + 说话人分离 + 时间戳；体积大，与本机常驻预算冲突</td>
+        </tr>
+        <tr>
+          <td><strong>Moonshine v2</strong></td><td class="num">tiny / base</td>
+          <td>英文</td><td class="num">&lt; 1 GB</td>
+          <td>MIT</td><td>ONNX / MLX</td>
+          <td>低延迟英文首选；中文不适用，可做语种路由的一支</td>
+        </tr>
+        <tr>
+          <td><strong>Zipformer / Paraformer 流式</strong></td><td class="num">0.1—0.3B</td>
+          <td>中英</td><td class="num">200—600 MB</td>
+          <td>Apache-2.0</td><td>sherpa-onnx online recognizer</td>
+          <td>唯一能真正做到边录边出字的一类；需实现流式管道（阶段 7），不是换 manifest 能完成</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="card amber">
+    <h3>首选档案：Qwen3-ASR-0.6B</h3>
+    <dl class="kv">
+      <dt>核心能力</dt><dd>多语言转写 + 自动语种识别；中文方言覆盖（安徽、东北、闽南、吴语、粤语等 22 种）；歌词与说唱识别</dd>
+      <dt>发布/更新</dt><dd>sherpa-onnx 导出包标记 2026-03-25；上游 Qwen 仓库持续更新</dd>
+      <dt>许可</dt><dd>Apache-2.0（权重与导出脚本同许可）</dd>
+      <dt>硬件</dt><dd>CPU 即可；包 942 MB，含 conv_frontend / encoder / decoder / tokenizer</dd>
+      <dt>性能参考</dt><dd>1.7B 混合 int8 导出在 2 线程 CPU 上 RTF 0.743、LibriSpeech-Long 聚合 WER 3.95%；0.6B 更快但无公开同口径数据</dd>
+      <dt>接入</dt><dd>sherpa-onnx <code>OfflineRecognizer</code> 的 Qwen3-ASR 配置；替换现有 SenseVoice 分支</dd>
+      <dt>获取</dt><dd>GitHub <code>k2-fsa/sherpa-onnx</code> releases <code>asr-models</code>；ModelScope <code>Qwen/Qwen3-ASR-0.6B</code> 可取原始权重</dd>
+      <dt>主要限制</dt><dd>decoder 默认 512 token 上限，长音频需要切段；导出接口不是原始 vLLM 流式实现</dd>
+    </dl>
+  </div>
+
+  <div class="callout">
+    <p><strong>为什么不建议直接上 1.7B：</strong>两个独立导出者都记录了同一个问题——对这个 Qwen3 解码器做整模型 int8，稀有词与低资源语言会明显退化（越南语 WER 从 5.9 涨到 18.3）。若要用 1.7B，走 fp16 + GPU 或混合精度保留 attention 为 FP32，代价是 4.5 GB 体积与更慢的 CPU 回退。</p>
+  </div>
+
+  <div class="verdict">
+    <h4>本章判断</h4>
+    <p>ASR 先换 Qwen3-ASR-0.6B（一条分支，收益最大），把 SenseVoice 保留为「低延迟、短音频」的备选；流式识别留到阶段 7，用 Zipformer 而不是硬把非流式模型包装成流式。</p>
+  </div>
+</section>
+
+<section id="s07" data-nav="语音合成">
+  <h2><span class="num">07</span>语音合成</h2>
+  <p class="sub">质量上限很高，但「能商用」的只有六款。</p>
+
+  <p>TTS 是 2026 年开源进展最猛的方向，也是许可证最乱的方向。IndexTTS-2.5、FireRedTTS3、Fish Speech 在主观听感上确实更强，但它们的权重许可都带附加条件；<strong>本项目要接的是能长期商用的底座，不是评测冠军</strong>。按这个标准筛完，剩下六款。</p>
+
+  <div class="tw">
+    <table>
+      <caption>TTS 候选（「可商用」指权重许可允许商业使用且无月活/营收阈值）</caption>
+      <thead><tr><th>模型</th><th class="num">规模</th><th>能力</th><th class="num">体积 / 显存</th><th>许可</th><th>形态</th><th>定位与主要限制</th></tr></thead>
+      <tbody>
+        <tr>
+          <td><strong>Kokoro v1.1</strong></td><td class="num">82M</td>
+          <td>中英混排，103 音色（3 英文女 + 55 中文女 + 45 中文男），无克隆</td><td class="num">约 0.14 GB（v1.0 口径）</td>
+          <td>Apache-2.0</td><td>sherpa-onnx（<strong>v1.0 已在用</strong>）</td>
+          <td><span class="tag green">首选</span>CPU 实时率约 0.33；只换 manifest 与 voices 映射，零代码</td>
+        </tr>
+        <tr>
+          <td><strong>Qwen3-TTS-0.6B / 1.7B</strong></td><td class="num">0.6B / 1.7B</td>
+          <td>10 语言，3 秒克隆、自然语言声音设计、97 ms 首包</td><td class="num">4 GB / 8 GB 显存；MLX 8bit 约 2.9 GB</td>
+          <td>Apache-2.0</td><td>官方 PyTorch；mlx-community 8bit</td>
+          <td><span class="tag amber">次选</span>质量与可控性最好的一档；<strong>Mac 上需走 MLX 移植</strong>，官方路径是 CUDA</td>
+        </tr>
+        <tr>
+          <td><strong>VoxCPM2</strong></td><td class="num">约 2B</td>
+          <td>中英与多方言，48 kHz，零样本克隆</td><td class="num">3.08 GB（8bit MLX）</td>
+          <td>Apache-2.0</td><td>MLX（<strong>已验收</strong>）</td>
+          <td><span class="tag blue">现状</span>本机实测 15 字合成 2.3 s 首请求 / 1.6 s 热请求；当前只支持 <code>speed=1</code></td>
+        </tr>
+        <tr>
+          <td><strong>CosyVoice 3</strong></td><td class="num">1.5B</td>
+          <td>9 语言 18 种中文方言，跨语种零样本克隆，流式</td><td class="num">约 3 GB</td>
+          <td>Apache-2.0</td><td>官方 PyTorch；需自建 ONNX/MLX</td>
+          <td>方言与韵律标杆；官方最后开源为 2025-12，后续无更新</td>
+        </tr>
+        <tr>
+          <td><strong>ZipVoice</strong></td><td class="num">123M</td>
+          <td>中英零样本克隆，ONNX CPU</td><td class="num">约 200 MB</td>
+          <td>Apache-2.0</td><td>sherpa-onnx 已集成</td>
+          <td>唯一「CPU + 克隆 + 宽松许可」组合；RTF 1.3—3.0，比 Kokoro 慢 4—9 倍</td>
+        </tr>
+        <tr>
+          <td><strong>MeloTTS</strong></td><td class="num">小</td>
+          <td>多语言，CPU 实时</td><td class="num">约 200 MB</td>
+          <td>MIT</td><td>ONNX / PyTorch</td>
+          <td>许可最干净、部署最轻；音色表现力明显弱于前四款</td>
+        </tr>
+        <tr>
+          <td><strong>IndexTTS-2.5</strong></td><td class="num">0.8B</td>
+          <td>5 语言，音色/情感解耦，时长控制，5 s 克隆</td><td class="num">约 6 GB 显存</td>
+          <td><strong>bilibili Model Use License</strong></td><td>PyTorch；社区 MLX 移植</td>
+          <td><span class="tag red">许可受限</span>月活 &gt; 1 亿或年营收 &gt; 10 亿元需单独授权</td>
+        </tr>
+        <tr>
+          <td><strong>FireRedTTS3</strong></td><td class="num">未公布</td>
+          <td>24 语言 21 方言，声音设计、内容编辑</td><td class="num">未公布</td>
+          <td>Apache-2.0，但克隆仅学术</td><td>PyTorch</td>
+          <td><span class="tag red">用途受限</span>零样本克隆明确声明仅限研究，不能据 Apache 推断可商用</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>本机最现实的两步</h3>
+  <p><strong>第一步只换 manifest</strong>：Kokoro v1.1 与现有 v1.0 是同一 sherpa-onnx Kokoro 配置，模型文件结构一致（model / voices / tokens / lexicon），区别只在音色数量从 53 增到 103。把 <code>voices</code> 从单一 <code>default</code> 扩成若干常用音色（如 <code>zf_001</code> 女声、<code>zm_</code> 男声），验证器已支持 speaker_id 映射。这是整份清单里<strong>唯一零代码、当天可验收</strong>的升级。</p>
+  <p><strong>第二步才考虑克隆</strong>：若必须上音色克隆，优先 Qwen3-TTS-0.6B 的 MLX 8bit（2.9 GB），而不是 IndexTTS——后者要先解决许可条款，再解决 Mac 上的 CUDA 依赖。</p>
+
+  <div class="callout">
+    <p><strong>三个容易踩的许可坑：</strong>① Piper 原仓库已归档，当前维护分支 <code>OHF-Voice/piper1-gpl</code> 是 <strong>GPL-3.0</strong>，不能像 Apache 那样直接打包进 MIT/Apache 项目；要用 Piper 音色就走 sherpa-onnx 的 VITS/Piper 格式，不要引入新库。② F5-TTS、ChatTTS、XTTS-v2 的权重是 CC-BY-NC 或研究许可，代码开源不等于权重可商用。③ Chatterbox 输出带隐形水印，商用场景需确认合规。</p>
+  </div>
+
+  <div class="verdict">
+    <h4>本章判断</h4>
+    <p>先把 Kokoro v1.1 的音色扩起来（零代码），把克隆能力留给 Qwen3-TTS 的 MLX 路线。VoxCPM2 保留为高质量非克隆档；IndexTTS 与 FireRedTTS3 不进入商用底座候选。</p>
+  </div>
+</section>
+
+<section id="s08" data-nav="前后处理">
+  <h2><span class="num">08</span>前后处理与嵌入</h2>
+  <p class="sub">manifest 已经预留了能力名，但 worker 还不会做。</p>
+
+  <p>manifest 的能力枚举里已经写了 <code>vad</code>、<code>diarization</code>、<code>punctuation</code>、<code>enhancement</code>、<code>separation</code>，但 worker 只实现了 asr 与 tts 两条路径。这意味着<strong>这些模型可以写进 manifest，却一定会在 load 时返回 <code>worker_unavailable</code></strong>。清单的价值是提前定好「到时候接谁」，而不是现在就接。</p>
+
+  <div class="tw">
+    <table>
+      <caption>语音前后处理与检索增强候选（体积/许可为公开资料量级，接入前需逐仓库复核）</caption>
+      <thead><tr><th>能力</th><th>推荐模型</th><th>引擎</th><th>manifest 能否声明</th><th>接入代价</th></tr></thead>
+      <tbody>
+        <tr><td>语音活动检测</td><td>Silero VAD；TEN VAD 备选</td><td>ONNX（sherpa-onnx 内置 VAD）</td><td>能（vad）</td><td>低：VAD 已是 sherpa-onnx 一等能力，只缺 worker 分支与端点</td></tr>
+        <tr><td>标点恢复</td><td>CT-Transformer</td><td>ONNX（sherpa-onnx）</td><td>能（punctuation）</td><td>低：与 ASR 串在同一 worker 内即可</td></tr>
+        <tr><td>说话人分离</td><td>pyannote 分段 + 3D-Speaker / WeSpeaker 聚类；Sortformer v1/v2.1（MLX）</td><td>ONNX / MLX</td><td>能（diarization）</td><td>中：需要分段—嵌入—聚类的多步流程，不是单次推理</td></tr>
+        <tr><td>说话人识别/验证</td><td>CAM++、ERes2Net、3D-Speaker 系列</td><td>ONNX（sherpa-onnx）</td><td>能（按 diarization 近似）</td><td>中：需要声纹注册与比对接口，超出当前 API 形状</td></tr>
+        <tr><td>语音增强/降噪</td><td>GTCRN、DPDFNet</td><td>ONNX（sherpa-onnx）</td><td>能（enhancement）</td><td>中：输入输出都是音频流，需要新的 artifact 类型</td></tr>
+        <tr><td>人声/伴奏分离</td><td>MossFormer2、SAM-Audio（文本引导）</td><td>MLX / ONNX</td><td>能（separation）</td><td>高：属于音频处理管线，非 OpenAI 兼容接口能表达</td></tr>
+        <tr><td>音频事件分类</td><td>CED、Zipformer 音频打标</td><td>ONNX（sherpa-onnx）</td><td>不能（无对应 capability）</td><td>高：需新增 capability 与端点</td></tr>
+        <tr><td>文本嵌入（RAG）</td><td>EmbeddingGemma 2、Qwen3-Embedding、bge-m3</td><td>ONNX / LiteRT</td><td>不能（无 embedding capability）</td><td>中：需新增 <code>/v1/embeddings</code> 与 capability</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>如果目标只是「看视频同传」这条主链，真正需要的前处理只有两个：<strong>VAD 断句</strong>与<strong>标点恢复</strong>。说话人分离、增强、源分离都属于「录音转写 / 播客本地化」场景，可以等主链稳定后再排。嵌入则完全取决于是否要做本地知识库——当前范围里没有 RAG，可以最后考虑。</p>
+
+  <div class="verdict">
+    <h4>本章判断</h4>
+    <p>本阶段只预留 capability 与 manifest，不实现 worker。等 VAD + 标点这两个「主链必需项」一起做，避免为一个能力单独引入一套音频流接口。</p>
+  </div>
+</section>
+
+<section id="s09" data-nav="分档与顺序">
+  <h2><span class="num">09</span>分档与落地顺序</h2>
+  <p class="sub">按「改多少代码」分三档，再按「收益/成本」排序。</p>
+
+  <p>清单里的模型可以按接入代价分成三档。这个分档比「能力强弱」更有用，因为它直接对应工作量：A 档当天能验收，B 档一次 worker 改动，C 档要动接口形状。</p>
+
+  <div class="grid3">
+    <div class="card green">
+      <h3>A 档 · 改 manifest</h3>
+      <p><strong>Kokoro v1.1</strong>（同引擎同布局，扩音色）、<strong>SenseVoice 其它语种包</strong>、<strong>VoxCPM2 参数放松</strong>（speed/voice）。前提是先完成 llama.cpp 升级，否则 GGUF 侧没有 A 档。</p>
+      <p><span class="tag green">当天可验收</span><span class="tag green">零 Go 改动</span></p>
+    </div>
+    <div class="card amber">
+      <h3>B 档 · 一处 worker 分支</h3>
+      <p><strong>Qwen3-ASR-0.6B</strong>、<strong>ZipVoice</strong>（CPU 克隆）、<strong>VITS/Piper/Matcha</strong>、<strong>Silero VAD</strong>、<strong>CT-Transformer</strong>。都是「同一 C API、换配置结构」，不需要改协议。</p>
+      <p><span class="tag amber">1—3 天/项</span><span class="tag amber">需新验收脚本</span></p>
+    </div>
+    <div class="card red">
+      <h3>C 档 · 改架构</h3>
+      <p><strong>视觉（mmproj + 图像 artifact + 多模态 content）</strong>、<strong>全双工语音</strong>、<strong>MLX 侧 ASR/LLM</strong>、<strong>/v1/embeddings</strong>。任何一项都会动到 HTTP 契约。</p>
+      <p><span class="tag red">需设计评审</span><span class="tag red">阶段 7+</span></p>
+    </div>
+  </div>
+
+  <figure>
+    <div class="fig-box">
+      <svg viewBox="0 0 960 360" role="img" aria-label="图 2：候选模型在 64 GB 统一内存中的 4-bit 占用条形图，并标出 40 GB 建议上限">
+        <text x="40" y="26" font-size="13" fill="#333941" font-weight="650">64 GB 统一内存下的模型占用（4-bit，含 8K 上下文开销）</text>
+
+        <text x="647" y="48" font-size="11" fill="#8F3F06" text-anchor="middle">建议常驻上限 40 GB</text>
+        <line x1="647" y1="54" x2="647" y2="296" stroke="#B45309" stroke-width="1.5" stroke-dasharray="5 4"/>
+
+        <text x="200" y="74" font-size="12" fill="#333941" text-anchor="end">Qwen3.5-9B Q4</text>
+        <rect x="210" y="60" width="62" height="20" rx="3" fill="#2E7D32"/>
+        <text x="278" y="74" font-size="11" fill="#4A505A">5.7 GB</text>
+
+        <text x="200" y="108" font-size="12" fill="#333941" text-anchor="end">Gemma 4 12B</text>
+        <rect x="210" y="94" width="73" height="20" rx="3" fill="#2E7D32"/>
+        <text x="289" y="108" font-size="11" fill="#4A505A">6.7 GB</text>
+
+        <text x="200" y="142" font-size="12" fill="#333941" text-anchor="end">gpt-oss-20b MXFP4</text>
+        <rect x="210" y="128" width="161" height="20" rx="3" fill="#2E7D32"/>
+        <text x="377" y="142" font-size="11" fill="#4A505A">14.7 GB</text>
+
+        <text x="200" y="176" font-size="12" fill="#333941" text-anchor="end">Gemma 4 26B-A4B</text>
+        <rect x="210" y="162" width="197" height="20" rx="3" fill="#2E7D32"/>
+        <text x="413" y="176" font-size="11" fill="#4A505A">18.0 GB</text>
+
+        <text x="200" y="210" font-size="12" fill="#333941" text-anchor="end">Qwen3.8-27B Q4</text>
+        <rect x="210" y="196" width="202" height="20" rx="3" fill="#2E7D32"/>
+        <text x="418" y="210" font-size="11" fill="#4A505A">18.5 GB</text>
+
+        <text x="200" y="244" font-size="12" fill="#333941" text-anchor="end">Qwen3.6-35B-A3B</text>
+        <rect x="210" y="230" width="264" height="20" rx="3" fill="#B45309"/>
+        <text x="480" y="244" font-size="11" fill="#4A505A">24.1 GB</text>
+
+        <text x="200" y="278" font-size="12" fill="#333941" text-anchor="end">Kokoro v1.1 int8</text>
+        <rect x="210" y="264" width="3" height="20" rx="1" fill="#0F766E"/>
+        <text x="219" y="278" font-size="11" fill="#4A505A">0.15 GB</text>
+
+        <line x1="210" y1="296" x2="910" y2="296" stroke="#4A505A" stroke-width="1"/>
+        <text x="210" y="316" font-size="11" fill="#4A505A" text-anchor="middle">0</text>
+        <text x="297" y="316" font-size="11" fill="#4A505A" text-anchor="middle">8</text>
+        <text x="385" y="316" font-size="11" fill="#4A505A" text-anchor="middle">16</text>
+        <text x="472" y="316" font-size="11" fill="#4A505A" text-anchor="middle">24</text>
+        <text x="560" y="316" font-size="11" fill="#4A505A" text-anchor="middle">32</text>
+        <text x="647" y="316" font-size="11" fill="#4A505A" text-anchor="middle">40</text>
+        <text x="735" y="316" font-size="11" fill="#4A505A" text-anchor="middle">48</text>
+        <text x="822" y="316" font-size="11" fill="#4A505A" text-anchor="middle">56</text>
+        <text x="910" y="316" font-size="11" fill="#4A505A" text-anchor="middle">64 GB</text>
+
+        <rect x="210" y="336" width="10" height="10" fill="#2E7D32"/>
+        <text x="226" y="345" font-size="11" fill="#4A505A">舒适区（≤ 20 GB）</text>
+        <rect x="360" y="336" width="10" height="10" fill="#B45309"/>
+        <text x="376" y="345" font-size="11" fill="#4A505A">余量偏紧（20—25 GB）</text>
+        <rect x="530" y="336" width="10" height="10" fill="#0F766E"/>
+        <text x="546" y="345" font-size="11" fill="#4A505A">语音模型可忽略不计</text>
+      </svg>
+    </div>
+    <figcaption><b>图 2 · 64 GB 统一内存下的模型占用。</b>数值取各仓库 4-bit 权重加 8K 上下文 KV 与运行时开销；Kokoro 为 int8 ONNX 包。40 GB 上限是为系统、Go/Web 服务与文件缓存预留的余量。<span class="src">来源：Unsloth / ggml-org / SoAIHQ 模型卡与 Hugging Face 文件清单，2026</span></figcaption>
+  </figure>
+
+  <h3>落地顺序</h3>
+  <ol class="steps">
+    <li><b>升级 llama.cpp 并钉死版本</b>：取 2026-11 之后的 build（含 GDN 重放修复），把 build 号写进验收脚本与 manifest 注释；先跑一遍现有 Qwen2.5-0.5B 验收，确认没有回归。</li>
+    <li><b>Kokoro v1.1 换版</b>：新增 manifest，voices 扩到常用中文音色，跑两次同实例合成，核对采样率 24 kHz 与 speaker 数 ≥ 最大 speaker_id + 1。</li>
+    <li><b>Qwen3-ASR-0.6B</b>：worker 增加分支，用中文、粤语、英文各一段音频验收；同时保留 SenseVoice 作为短音频备选，比较两者在同一段音频上的文本差异。</li>
+    <li><b>Qwen3.5-9B 文本</b>：单文件 GGUF，32K 上下文，跑通 stream:true 与取消后槽复用；稳定后再评估 Gemma 4 26B-A4B。</li>
+    <li><b>视觉预留</b>：只在 manifest 校验器与 artifact 层加类型与布局枚举，不实现加载；等文本与语音两条链路都稳定后再排实现。</li>
+  </ol>
+
+  <div class="verdict">
+    <h4>本章判断</h4>
+    <p>按 A → B → C 推进，每档只引入一种新失败模式。最忌讳的是同时升运行时、换 ASR、加视觉——一旦验收失败，无法判断是哪一层的问题。</p>
+  </div>
+</section>
+
+<section id="s10" data-nav="许可与风险">
+  <h2><span class="num">10</span>许可与风险清单</h2>
+  <p class="sub">按「会不会让你返工」排序，而不是按严重程度。</p>
+
+  <div class="tw">
+    <table>
+      <caption>接入前必须处理的风险项</caption>
+      <thead><tr><th>风险</th><th>涉及对象</th><th>事实</th><th>处置</th></tr></thead>
+      <tbody>
+        <tr><td>商用阈值条款</td><td>IndexTTS-2.5</td><td>权重为 bilibili Model Use License：月活 &gt; 1 亿或年营收 &gt; 10 亿元需单独授权</td><td><span class="tag red">不进底座</span>仅内部试验，或改用 Qwen3-TTS</td></tr>
+        <tr><td>用途限制</td><td>FireRedTTS3</td><td>仓库标 Apache-2.0，但 README 明确零样本克隆仅限学术研究</td><td><span class="tag red">不做克隆商用</span>不能据 Apache 推断可用</td></tr>
+        <tr><td>GPL 传染</td><td>Piper 新维护库</td><td>原 rhasspy/piper 已归档，<code>OHF-Voice/piper1-gpl</code> 为 GPL-3.0</td><td><span class="tag amber">不打包</span>用 sherpa-onnx 运行 Piper 格式音色</td></tr>
+        <tr><td>权重非商用</td><td>F5-TTS、ChatTTS、XTTS-v2、Spark-TTS、MaskGCT</td><td>代码多为 MIT，但权重是 CC-BY-NC 或研究许可</td><td><span class="tag red">排除</span>不要按「代码许可」判断权重</td></tr>
+        <tr><td>隐形水印</td><td>Chatterbox</td><td>MIT 许可，但输出音频带隐形水印</td><td><span class="tag amber">商用前确认</span>合规场景需评估</td></tr>
+        <tr><td>量化降质</td><td>Qwen3-ASR-1.7B int8</td><td>整模型动态 int8 使越南语 FLEURS WER 从 5.9 升至 18.3</td><td><span class="tag amber">改 fp16</span>或保留 attention 为 FP32</td></tr>
+        <tr><td>架构不支持</td><td>全部多模态 GGUF</td><td>加载器只接受单文件，无 <code>--mmproj</code></td><td><span class="tag red">需改代码</span>见 §05 三处改造</td></tr>
+        <tr><td>模板依赖</td><td>gpt-oss-20b</td><td>基于 harmony 格式训练，手拼 prompt 会输出错乱</td><td><span class="tag amber">用官方模板</span>不要绕过 chat template</td></tr>
+        <tr><td>生态不兼容</td><td>Qwen3.5 全系</td><td>独立 mmproj 文件导致 Ollama 无法加载</td><td><span class="tag green">无影响</span>本项目直连 llama-server</td></tr>
+        <tr><td>版本漂移</td><td>llama.cpp 固定 commit</td><td>钉死 b13007 会持续落后于新架构</td><td><span class="tag amber">定期升级</span>CI 加「目标模型可加载」冒烟测试</td></tr>
+        <tr><td>信源失真</td><td>本地模型榜单站</td><td>多个聚合站对同一模型给出不同参数与体积，部分为模型生成内容</td><td><span class="tag amber">只信模型卡</span>体积以 HF/MS 文件清单为准</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>还需要你确认的三件事</h3>
+  <ol>
+    <li><strong>商用边界</strong>：如果这个运行时只服务个人与内部工具，「商用许可」这条筛子可以放松，IndexTTS-2.5 与 FireRedTTS3 就值得纳入；如果要对外提供托管服务，则必须严格按上表执行。</li>
+    <li><strong>是否需要音色克隆</strong>：不需要的话，Kokoro + VoxCPM2 已经覆盖中英与方言；需要的话，Qwen3-TTS 的 MLX 移植是唯一「许可干净 + 质量在线」的路径。</li>
+    <li><strong>视觉是否在路线图内</strong>：如果一年内都不做视觉，就不必为 mmproj 提前改加载器；如果半年内要做，建议现在就把布局枚举加上，避免以后改 manifest 格式。</li>
+  </ol>
+
+  <div class="verdict">
+    <h4>本章判断</h4>
+    <p>许可风险全部集中在 TTS，且都能在「写 manifest 之前」用一张表排除。真正的技术风险只有两个：运行时版本与多模态加载器，两者都需要改代码，不是换模型能绕过的。</p>
+  </div>
+</section>
+
+<section id="s11" data-nav="参考来源">
+  <h2><span class="num">11</span>参考来源</h2>
+  <p class="sub">按「官方一手」与「社区转换/评测」分组，核实时点均为 2026-12-06。</p>
+
+  <h3>一手：官方发布与文档</h3>
+  <ol class="refs">
+    <li>Qwen 团队。<a href="https://qwen.ai/blog?id=qwen3.6-35b-a3b">Qwen3.6-35B-A3B：智能体编程利器，现已开源</a>。<span class="t">官方博客，2026-04-15</span></li>
+    <li>Qwen 团队。<a href="https://qwen.ai/blog?id=qwen3tts-0115">Qwen3-TTS 全家桶开源</a>。<span class="t">官方博客，2026-01；0.6B/1.7B、Apache-2.0、97 ms 首包</span></li>
+    <li>Google AI for Developers。<a href="https://ai.google.dev/gemma/docs/integrations/llamacpp">Run Gemma with llama.cpp</a>。<span class="t">E2B/E4B/12B/26B-A4B/31B 的 GGUF 仓库、mmproj 与音频支持范围</span></li>
+    <li>Google AI for Developers。<a href="https://developers.google.com/edge/litert-lm/models/gemma-4">Gemma 4 · LiteRT-LM</a>。<span class="t">Apache-2.0、MTP 加速、边缘档规格</span></li>
+    <li>k2-fsa。<a href="https://k2-fsa.github.io/sherpa/onnx/qwen3-asr/index.html">Qwen3-ASR · sherpa-onnx</a>。<span class="t">30 语言 + 22 方言、平台矩阵、导出脚本</span></li>
+    <li>k2-fsa。<a href="https://k2-fsa.github.io/sherpa/onnx/qwen3-asr/export.html">Export Qwen3-ASR to sherpa-onnx</a>。<span class="t">导出包文件名、体积与 ModelScope 位置</span></li>
+    <li>k2-fsa。<a href="https://k2-fsa.github.io/sherpa/onnx/tts/pretrained_models/index.html">Pre-trained TTS models</a>。<span class="t">Kokoro v1.0/v1.1、KittenTTS、Matcha、Piper、VITS 清单</span></li>
+    <li>k2-fsa。<a href="https://github.com/k2-fsa/sherpa-onnx/pull/1942">Add Kokoro v1.1-zh</a>。<span class="t">103 音色的 speaker 区间划分</span></li>
+    <li>llama.cpp。<span class="t">b12676（GDN 回滚改重放）、MTP 合入（2026-05-16）、Gemma 4 首日支持（2026-04-02）等提交与发布记录</span></li>
+  </ol>
+
+  <h3>二手：官方权重的社区转换与档案</h3>
+  <ol class="refs">
+    <li>Jundot。<a href="https://huggingface.co/Jundot/Qwen3.8-27B-oQ2.5e-mtp">Qwen3.8-27B oQ2.5e MTP</a>。<span class="t">混合精度 MLX 量化，11.89 GiB，含视觉塔与 MTP 头，Apache-2.0</span></li>
+    <li>Xylolabs。<a href="https://huggingface.co/Xylolabs/Qwen3.8-27B-MLX-4bit">Qwen3.8-27B MLX 4-bit</a>。<span class="t">15.13 GB 纯文本转换（去掉视觉塔与 MTP），mlx-lm 0.32.2</span></li>
+    <li>SoAIHQ。<a href="https://huggingface.co/SoAIHQ/gemma-4-26B-A4B-it-GGUF">gemma-4-26B-A4B-it GGUF</a>。<span class="t">Q4_K_M 16.8 GB + mmproj 1.2 GB，25.2B/3.8B 激活</span></li>
+    <li>solavr。<a href="https://huggingface.co/solavr/sherpa-onnx-qwen3-asr-1.7B-int8">Qwen3-ASR 1.7B 混合 INT8</a>。<span class="t">RTF 0.743、聚合 WER 3.95%、峰值内存 3.4 GB 的参考测量</span></li>
+    <li>luigi000。<a href="https://huggingface.co/luigi000/qwen3-asr-1.7b-onnx-fp16">Qwen3-ASR 1.7B fp16 导出</a>。<span class="t">int8 降质证据（越南语 WER 5.9→18.3）</span></li>
+    <li>index-tts。<a href="https://github.com/index-tts/index-tts">IndexTTS 仓库与许可</a>。<span class="t">bilibili Model Use License、2.5 版 0.8B / 5 语言 / 6 GB 显存</span></li>
+    <li>ModelScope 模型页。<span class="t">本次用其 API 核对 <code>unsloth/Qwen3.5-9B-GGUF</code>、<code>ggml-org/gemma-4-26B-A4B-it-GGUF</code>、<code>Qwen/Qwen3-ASR-0.6B</code> 的仓库存在性与文件 SHA-256</span></li>
+  </ol>
+
+  <div class="callout">
+    <p><strong>证据强度说明：</strong>本清单中「体积」均为一手仓库文件字节数或模型卡标注；「性能」除标注「本机实测」者外，均来自第三方测量或厂商自述，只用于量级判断。没有任何一项在本机重新跑过基准。</p>
+  </div>
+</section>
+
+</div>
+</main>
+
+<footer>
+  <div class="wrap">
+    <span>OmniRuntime 端侧模型选型清单（2026-12）</span>
+    <span class="copy">© 2026 研发中心</span>
+  </div>
+</footer>
+
+</body>
+</html>

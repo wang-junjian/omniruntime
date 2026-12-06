@@ -45,6 +45,8 @@ type fixtureConfig struct {
 	alias     string
 	host      string
 	model     string
+	mmproj    string
+	reasoning string
 	threads   int
 	batch     int
 	context   int
@@ -62,6 +64,8 @@ func parseFlags(args []string) (fixtureConfig, error) {
 	flags.StringVar(&config.alias, "alias", "", "instance alias")
 	flags.StringVar(&config.host, "host", "", "UNIX socket path")
 	flags.StringVar(&config.model, "model", "", "GGUF model path")
+	flags.StringVar(&config.mmproj, "mmproj", "", "multimodal projector path")
+	flags.StringVar(&config.reasoning, "reasoning", "", "reasoning mode")
 	flags.IntVar(&config.threads, "threads", 0, "thread count")
 	flags.IntVar(&config.batch, "threads-batch", 0, "batch thread count")
 	flags.IntVar(&config.context, "ctx-size", 0, "context size")
@@ -82,6 +86,8 @@ func parseFlags(args []string) (fixtureConfig, error) {
 	}
 	expectedHost := filepath.Join("/tmp", "omniruntime-"+config.alias, "s.sock")
 	if !artifact.ValidRequestID(config.alias) || config.host != expectedHost || config.model == "" ||
+		config.mmproj != "" && (!filepath.IsAbs(config.mmproj) || config.reasoning != "off") ||
+		config.mmproj == "" && config.reasoning != "" ||
 		config.threads < 1 || config.batch != config.threads || config.context < 1 || config.parallel != 1 ||
 		config.gpuLayers != 0 || !config.noBatch || !config.noUI {
 		return fixtureConfig{}, errors.New("fixture llama-server received unsupported process arguments")

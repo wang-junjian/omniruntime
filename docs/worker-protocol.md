@@ -1,6 +1,6 @@
 # OmniRuntime worker 协议 v1
 
-状态：阶段 6 已实现本机 HTTP/1.1 JSON 控制接口、ONNX ASR/TTS、VoxCPM2 MLX 非流式 TTS 和直接监督的 llama-server 流式聊天。Python MLX worker 复用同一 worker v1 DTO 与 artifact 生命周期；worker v1 的 WebSocket 流接口仍为后续契约。
+状态：阶段 7 已实现本机 HTTP/1.1 JSON 控制接口、ONNX ASR/TTS、VoxCPM2 MLX 非流式 TTS、直接监督的 llama-server 流式聊天和公开 GGUF LLM WebSocket 文本流。Python MLX worker 复用同一 worker v1 DTO 与 artifact 生命周期。worker v1 的 `/v1/stream` 仍未实现；第 15 节的公开接口不是 worker 适配层。
 
 ## 1. 目的与边界
 
@@ -551,6 +551,7 @@ GGUF LLM 不使用本文件定义的 worker v1 DTO。主服务直接拥有 llama
 - `cmd.Start` 成功后原子写入进程记录，再启动 Wait goroutine。记录写失败必须 kill 并同步 Wait。
 - 主服务重启严格读取进程记录，通过 `ps` 核对 executable、完整参数和唯一实例 alias。身份匹配才 kill 并等待退出；身份不符不得终止进程。
 - `POST /v1/chat/completions` 只支持公开 `stream: true`。主服务把已验证的 runtime 请求转换为独立上游 DTO，不增加内部 NDJSON、内部 SSE 或适配 worker。
+- `gguf-multimodal` 声明主 GGUF 与 mmproj 两个文件；加载时两者都重新校验，并向 llama-server 传入 `--mmproj` 和 `--reasoning off`，确保公开流返回正式回答而不是仅含上游 reasoning_content。user content 支持文本 part 与 PNG/JPEG base64 data URL，文本模型拒绝图片。
 - 上游 SSE parser 校验实例 alias、单个 index 0 choice、首 assistant role、finish 和 `[DONE]` 顺序。首个 role chunk 允许 `content:null`，其他 content null 无效。
 - 主服务固定公开 ID、created 和 model，不转发上游 ID、`system_fingerprint`、timings、usage 或扩展字段。
 - 唯一上游读取 goroutine 拥有执行槽和 reservation。正常 `[DONE]` 前，以及取消、超时和写失败后的后台清理，都必须通过私有 `GET /slots` 确认唯一槽 `is_processing=false`。
@@ -558,3 +559,104 @@ GGUF LLM 不使用本文件定义的 worker v1 DTO。主服务直接拥有 llama
 - unload 和 delete 先拒绝新 reservation，再 kill 加 Wait，最后等待实例 Idle。主服务重启从空 runtime map 开始，不自动加载或重放。
 
 llama-server 的 `/health`、`/v1/models`、`/v1/chat/completions` 和 `/slots` 是私有上游协议，不改变 worker v1 的兼容性。
+
+## 15. 公开自定义 WebSocket 文本与图像流
+
+阶段 7 在主服务公开 `GET /v1/audio/stream`。该端点复用第 7 节的版本、Credit、取消和关闭码概念，但不把主服务伪装成 worker。当前支持真实 GGUF LLM 文本流，多模态 GGUF 还接受图像 content part；不接收音频二进制帧，不实现流式 ASR/TTS，也不改变 worker v1 `/v1/stream` 的未实现状态。
+
+### 15.1 建立请求
+
+握手子协议为 `omniruntime.v1`。客户端必须在 10 秒内发送唯一的 `start` 文本帧。
+
+```json
+{
+  "type": "start",
+  "protocol_version": "1.0",
+  "request_id": "3e6be04e-b9b0-4c46-a20f-a914edcf533b",
+  "idempotency_key": "3e6be04e-b9b0-4c46-a20f-a914edcf533b",
+  "model": "qwen3.5-0.8b-q4_0-gguf",
+  "capability": "llm",
+  "input": {"messages": [{"role": "user", "content": "你好"}]},
+  "standard_options": {"max_tokens": 128},
+  "runtime_options": {},
+  "deadlines": {"queue_timeout_ms": 5000, "inference_timeout_ms": 60000},
+  "initial_credit_bytes": 1048576
+}
+```
+
+与 worker `start` 不同，公开请求使用 manifest `model`，不接收客户端指定的 `model_instance_id`。主服务从真实执行租约取得实例 ID。`standard_options` 只支持 temperature、top_p、max_tokens 和 stop，约束与公开 chat 相同。messages 复用 chat 的文本与图像 content part 校验，图片只接受多模态模型 user 消息中的 PNG/JPEG base64 data URL。runtime_options 只接受缺省、null 或空对象。
+
+两个 deadline 都是 1 至 600000 ms 的整数。主服务采用客户端值和自身配置中的较短值。初始 Credit 为 0 至 16777216 字节。未知字段、重复键、尾随 JSON、显式 null 和非法关联 ID 均被拒绝。
+
+### 15.2 输出顺序
+
+主服务成功取得真实流后发送 `accepted`。
+
+```json
+{
+  "type": "accepted",
+  "protocol_version": "1.0",
+  "request_id": "3e6be04e-b9b0-4c46-a20f-a914edcf533b",
+  "model_instance_id": "30ca01f3-f86f-4d58-9455-4ba1fa7ceaf2",
+  "sequence": 1
+}
+```
+
+每个非空内容增量发送一个 `text_delta`。初始 assistant role 不生成空文本增量。`byte_length` 是 text 的 UTF-8 字节数。
+
+```json
+{
+  "type": "text_delta",
+  "protocol_version": "1.0",
+  "request_id": "3e6be04e-b9b0-4c46-a20f-a914edcf533b",
+  "model_instance_id": "30ca01f3-f86f-4d58-9455-4ba1fa7ceaf2",
+  "sequence": 2,
+  "text": "增量文本",
+  "byte_length": 12
+}
+```
+
+成功终态为 `completed`。finish_reason 只可能是上游已验证的 stop 或 length。当前没有输出 artifact 或 token usage，因此对应字段为空。
+
+```json
+{
+  "type": "completed",
+  "protocol_version": "1.0",
+  "request_id": "3e6be04e-b9b0-4c46-a20f-a914edcf533b",
+  "model_instance_id": "30ca01f3-f86f-4d58-9455-4ba1fa7ceaf2",
+  "sequence": 5,
+  "output": {"artifacts": [], "usage": {}, "finish_reason": "stop"},
+  "metrics": {"queue_ms": 2, "inference_ms": 630, "time_to_first_output_ms": 45}
+}
+```
+
+失败或取消发送一个 `error`，不发送 `completed`。error 对象复用统一任务错误结构。若错误发生在 accepted 前，sequence 仍为 1，model_instance_id 是已保留实例或空字符串。所有其他输出帧的 sequence 从 1 开始连续递增。终态后以 1000 关闭。
+
+### 15.3 Credit 与取消
+
+客户端处理增量后发送 Credit。additional_bytes 是正整数，表示增量而不是绝对水位。未偿 Credit 不能超过 16777216 字节。
+
+```json
+{
+  "type": "credit",
+  "protocol_version": "1.0",
+  "request_id": "3e6be04e-b9b0-4c46-a20f-a914edcf533b",
+  "model_instance_id": "30ca01f3-f86f-4d58-9455-4ba1fa7ceaf2",
+  "additional_bytes": 524288
+}
+```
+
+主服务发送 text_delta 前扣除 byte_length。额度不足时不拆分增量，暂停调用 `ChatStream.Next`。上游读取因此受既有容量为 1 的拉取流限制，不增加无界缓冲。持续 10 秒额度不足返回 `backpressure_timeout`。WebSocket 写 deadline 为 10 秒。
+
+取消帧使用相同的协议版本、请求 ID 和实例 ID，type 为 `cancel`，不增加其他字段。取消、断连、背压超时和写失败只发起 `ChatStream.Close`。唯一 llama 上游读取 goroutine 仍按第 14 节确认 `/slots` 空闲并释放 lease。客户端收到终态不代表可以提前创建绕过队列的新执行槽。
+
+### 15.4 协议关闭
+
+| 关闭码 | 含义 |
+| --- | --- |
+| `4000` | JSON protocol_version 不受支持 |
+| `4001` | 帧结构、二进制输入、顺序或关联 ID 错误 |
+| `4002` | 文本帧、初始或未偿 Credit 超过上限 |
+| `4003` | 10 秒内未收到合法 start |
+
+RFC 6455 层要求客户端帧掩码，支持分片文本、Ping/Pong 和扩展长度。无效掩码、保留位、UTF-8 或帧长度使用相应的 WebSocket 协议错误，并映射到上述应用关闭码。一个连接不处理第二个 start，不自动重放请求。

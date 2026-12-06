@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,7 +20,11 @@ import (
 	"github.com/wang-junjian/omniruntime/internal/task"
 )
 
-const maxChatBodyBytes = 1 << 20
+const (
+	maxChatBodyBytes   = 16 << 20
+	maxChatImageBytes  = 12 << 20
+	maxChatContentPart = 16
+)
 
 type chatJSON struct {
 	Model       string
@@ -30,20 +35,42 @@ type chatJSON struct {
 	Stop        []string
 }
 
+type chatContentPartJSON struct {
+	Type     string
+	Text     string
+	ImageURL string
+}
+
 type chatMessageJSON struct {
 	Role    string
 	Content string
+	Parts   []chatContentPartJSON
 }
 
 func (r chatJSON) runtimeRequest(requestID string) runtime.ChatRequest {
 	messages := make([]runtime.ChatMessage, len(r.Messages))
 	for i, message := range r.Messages {
-		messages[i] = runtime.ChatMessage{Role: message.Role, Content: message.Content}
+		parts := make([]runtime.ChatContentPart, len(message.Parts))
+		for j, part := range message.Parts {
+			parts[j] = runtime.ChatContentPart{Type: part.Type, Text: part.Text, ImageURL: part.ImageURL}
+		}
+		messages[i] = runtime.ChatMessage{Role: message.Role, Content: message.Content, Parts: parts}
 	}
 	return runtime.ChatRequest{
 		ModelID: r.Model, RequestID: requestID, Messages: messages,
 		Temperature: r.Temperature, TopP: r.TopP, MaxTokens: r.MaxTokens, Stop: append([]string(nil), r.Stop...),
 	}
+}
+
+func chatHasImages(messages []chatMessageJSON) bool {
+	for _, message := range messages {
+		for _, part := range message.Parts {
+			if part.Type == "image_url" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func decodeChatJSON(w http.ResponseWriter, r *http.Request) (chatJSON, error) {
@@ -53,7 +80,7 @@ func decodeChatJSON(w http.ResponseWriter, r *http.Request) (chatJSON, error) {
 	}
 	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxChatBodyBytes))
 	if err != nil {
-		return chatJSON{}, chatInvalid("chat 请求无效或超过 1 MiB", "")
+		return chatJSON{}, chatInvalid("chat 请求无效或超过 16 MiB", "")
 	}
 	if !utf8.Valid(data) {
 		return chatJSON{}, chatInvalid("chat 请求必须是 UTF-8", "")
@@ -166,17 +193,20 @@ func decodeChatMessages(raw json.RawMessage, modelID string) ([]chatMessageJSON,
 		return nil, chatInvalid("messages 必须是包含 1 到 64 项的数组", modelID)
 	}
 	messages := make([]chatMessageJSON, len(encoded))
-	hasNonBlank := false
+	hasContent := false
 	for i, rawMessage := range encoded {
 		message, err := decodeChatMessage(rawMessage, modelID)
 		if err != nil {
 			return nil, err
 		}
 		messages[i] = message
-		hasNonBlank = hasNonBlank || strings.TrimSpace(message.Content) != ""
+		hasContent = hasContent || strings.TrimSpace(message.Content) != ""
+		for _, part := range message.Parts {
+			hasContent = hasContent || strings.TrimSpace(part.Text) != "" || part.ImageURL != ""
+		}
 	}
-	if !hasNonBlank {
-		return nil, chatInvalid("messages 至少需要一项非空白 content", modelID)
+	if !hasContent {
+		return nil, chatInvalid("messages 至少需要一项非空白文本或一张图片", modelID)
 	}
 	return messages, nil
 }
@@ -217,15 +247,12 @@ func decodeChatMessage(raw json.RawMessage, modelID string) (chatMessageJSON, er
 			}
 			message.Role = role
 		case "content":
-			trimmed := bytes.TrimSpace(value)
-			if len(trimmed) > 0 && (trimmed[0] == '[' || trimmed[0] == '{') {
-				return chatMessageJSON{}, chatUnsupported("多模态 message.content 尚未实现", modelID)
-			}
-			content, err := requiredJSONString(value)
-			if err != nil || strings.ContainsRune(content, '\x00') {
-				return chatMessageJSON{}, chatInvalid("message.content 必须是无 NUL 的字符串", modelID)
+			content, parts, err := decodeChatContent(value, message.Role, modelID)
+			if err != nil {
+				return chatMessageJSON{}, err
 			}
 			message.Content = content
+			message.Parts = parts
 		default:
 			if key == "name" || key == "tool_calls" || key == "tool_call_id" {
 				return chatMessageJSON{}, chatUnsupported("message."+key+" 字段尚未实现", modelID)
@@ -239,7 +266,84 @@ func decodeChatMessage(raw json.RawMessage, modelID string) (chatMessageJSON, er
 	if !seen["role"] || !seen["content"] {
 		return chatMessageJSON{}, chatInvalid("message.role 和 message.content 必填", modelID)
 	}
+	if message.Role != "user" && chatHasImages([]chatMessageJSON{message}) {
+		return chatMessageJSON{}, chatInvalid("图片只能放在 user 消息中", modelID)
+	}
 	return message, nil
+}
+
+func decodeChatContent(raw json.RawMessage, role, modelID string) (string, []chatContentPartJSON, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '[' {
+		content, err := requiredJSONString(raw)
+		if err != nil || strings.ContainsRune(content, '\x00') {
+			return "", nil, chatInvalid("message.content 必须是字符串或 content part 数组，且不能包含 NUL", modelID)
+		}
+		return content, nil, nil
+	}
+	var encoded []json.RawMessage
+	if err := json.Unmarshal(raw, &encoded); err != nil || encoded == nil || len(encoded) < 1 || len(encoded) > maxChatContentPart {
+		return "", nil, chatInvalid("多模态 content 必须包含 1 到 16 个 part", modelID)
+	}
+	parts := make([]chatContentPartJSON, len(encoded))
+	for i, rawPart := range encoded {
+		part, err := decodeChatContentPart(rawPart, role, modelID)
+		if err != nil {
+			return "", nil, err
+		}
+		parts[i] = part
+	}
+	return "", parts, nil
+}
+
+func decodeChatContentPart(raw json.RawMessage, role, modelID string) (chatContentPartJSON, error) {
+	fields, err := decodeAudioStreamObject(raw)
+	if err != nil {
+		return chatContentPartJSON{}, chatInvalid("content part 必须是无重复键的 JSON 对象", modelID)
+	}
+	kind, err := audioStreamString(fields, "type", true)
+	if err != nil {
+		return chatContentPartJSON{}, chatInvalid("content part.type 必须是 text 或 image_url", modelID)
+	}
+	switch kind {
+	case "text":
+		if err := audioStreamKnownFields(fields, "type", "text"); err != nil {
+			return chatContentPartJSON{}, chatInvalid("text part 只能包含 type 和 text", modelID)
+		}
+		text, err := audioStreamString(fields, "text", true)
+		if err != nil || strings.ContainsRune(text, '\x00') {
+			return chatContentPartJSON{}, chatInvalid("text part.text 必须是无 NUL 的字符串", modelID)
+		}
+		return chatContentPartJSON{Type: kind, Text: text}, nil
+	case "image_url":
+		if err := audioStreamKnownFields(fields, "type", "image_url"); err != nil {
+			return chatContentPartJSON{}, chatInvalid("image_url part 只能包含 type 和 image_url", modelID)
+		}
+		image, err := audioStreamObjectField(fields, "image_url", true)
+		if err != nil || audioStreamKnownFields(image, "url") != nil {
+			return chatContentPartJSON{}, chatInvalid("image_url 只能包含 url", modelID)
+		}
+		url, err := audioStreamString(image, "url", true)
+		if err != nil || !validChatImageURL(url) {
+			return chatContentPartJSON{}, chatInvalid("图片 url 必须是非空、有效且不超过 12 MiB 的 PNG/JPEG base64 data URL", modelID)
+		}
+		return chatContentPartJSON{Type: kind, ImageURL: url}, nil
+	default:
+		return chatContentPartJSON{}, chatInvalid("content part.type 必须是 text 或 image_url", modelID)
+	}
+}
+
+func validChatImageURL(url string) bool {
+	prefixEnd := strings.Index(url, ";base64,")
+	if prefixEnd < 0 || url[:prefixEnd] != "data:image/png" && url[:prefixEnd] != "data:image/jpeg" {
+		return false
+	}
+	encoded := url[prefixEnd+len(";base64,"):]
+	if encoded == "" || len(encoded) > base64.StdEncoding.EncodedLen(maxChatImageBytes) {
+		return false
+	}
+	decoded, err := base64.StdEncoding.DecodeString(encoded)
+	return err == nil && len(decoded) > 0 && len(decoded) <= maxChatImageBytes
 }
 
 func requiredJSONString(raw json.RawMessage) (string, error) {
@@ -344,8 +448,12 @@ func (h *Handler) chat(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "model_not_found", "模型不存在", request.Model)
 		return
 	}
-	if item.Capability != manifest.CapabilityLLM || item.Runtime != manifest.RuntimeGGUF || item.Layout != "gguf-single-file" {
+	if item.Capability != manifest.CapabilityLLM || item.Runtime != manifest.RuntimeGGUF || (item.Layout != manifest.LayoutGGUFSingleFile && item.Layout != manifest.LayoutGGUFMultimodal) {
 		writeError(w, http.StatusUnprocessableEntity, "capability_unsupported", "该模型不是 GGUF LLM 模型", request.Model)
+		return
+	}
+	if chatHasImages(request.Messages) && !item.Capabilities.SupportsInput(manifest.InputImage) {
+		writeError(w, http.StatusUnprocessableEntity, "capability_unsupported", "该模型不支持图像输入", request.Model)
 		return
 	}
 	flusher, ok := w.(http.Flusher)

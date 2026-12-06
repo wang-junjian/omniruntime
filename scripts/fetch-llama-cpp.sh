@@ -2,11 +2,11 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-LLAMA_TAG="b13007"
-LLAMA_COMMIT="8f50b1db9a53059029f35bb6ae0084c01cee7b0b"
-LLAMA_PACKAGE="llama-b13007-bin-macos-arm64.tar.gz"
-LLAMA_SIZE="17078784"
-LLAMA_SHA256="0b1f700ab0f40d4f147078c601a772503c4b70c02e93bff38b697917c6bbb60d"
+LLAMA_TAG="b13024"
+LLAMA_COMMIT="2ed8d0971bdc7b488dd58d21fd6ce1a0dc2b5737"
+LLAMA_PACKAGE="llama-b13024-bin-macos-arm64.tar.gz"
+LLAMA_SIZE="17089101"
+LLAMA_SHA256="275b536fe986487c7f69520e4f1e7296069da98a462576ff74ea340c4ab42ad1"
 LLAMA_URL="https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_TAG}/${LLAMA_PACKAGE}"
 DEST_DIR="${1:-$ROOT_DIR/third_party/llama.cpp}"
 MARKER="$DEST_DIR/.omniruntime-llama-package"
@@ -39,12 +39,12 @@ printf '%s  %s\n' "$LLAMA_SHA256" "$TMP_DIR/$LLAMA_PACKAGE" | shasum -a 256 -c -
 
 tar -tzf "$TMP_DIR/$LLAMA_PACKAGE" | while IFS= read -r entry; do
   case "$entry" in
-    llama-b13007|llama-b13007/*) ;;
+    llama-b13024|llama-b13024/*) ;;
     *) printf 'llama.cpp 归档包含未声明根路径: %s\n' "$entry" >&2; exit 1 ;;
   esac
 done
 tar -xzf "$TMP_DIR/$LLAMA_PACKAGE" -C "$TMP_DIR"
-EXTRACTED="$TMP_DIR/llama-b13007"
+EXTRACTED="$TMP_DIR/llama-b13024"
 if [[ ! -f "$EXTRACTED/llama-server" || ! -x "$EXTRACTED/llama-server" ]]; then
   printf 'llama.cpp 归档缺少可执行 llama-server。\n' >&2
   exit 1
@@ -54,7 +54,7 @@ if [[ -z "$(find "$EXTRACTED" -name '*.dylib' -print -quit)" ]]; then
   exit 1
 fi
 VERSION_OUTPUT="$(env -i PATH=/usr/bin:/bin DYLD_LIBRARY_PATH="$EXTRACTED" "$EXTRACTED/llama-server" --version 2>&1)"
-if [[ "$VERSION_OUTPUT" != *"13007"* || "$VERSION_OUTPUT" != *"${LLAMA_COMMIT:0:8}"* ]]; then
+if [[ "$VERSION_OUTPUT" != *"13024"* || "$VERSION_OUTPUT" != *"${LLAMA_COMMIT:0:8}"* ]]; then
   printf 'llama-server 版本不符合 %s / %s: %s\n' "$LLAMA_TAG" "$LLAMA_COMMIT" "$VERSION_OUTPUT" >&2
   exit 1
 fi

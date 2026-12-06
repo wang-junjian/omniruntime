@@ -1,0 +1,42 @@
+{
+  "id": "qwen3.5-0.8b-q4_0-gguf",
+  "name": "Qwen3.5 0.8B Q4_0 GGUF（图像 + 文本）",
+  "capability": "llm",
+  "runtime": "gguf",
+  "implementation": "llama.cpp",
+  "layout": "gguf-multimodal",
+  "source": {
+    "huggingface": "ggml-org/Qwen3.5-0.8B-GGUF",
+    "revision": "1c0b5292de5ccd62235595d1557c0d70d46c3d9d"
+  },
+  "files": [
+    "Qwen3.5-0.8B-Q4_0.gguf",
+    "mmproj-Qwen3.5-0.8B-Q8_0.gguf"
+  ],
+  "file_integrity": {
+    "Qwen3.5-0.8B-Q4_0.gguf": {
+      "size_bytes": 563036064,
+      "sha256": "57d1997790d1744fba5b40a7317df71ea5e2acee28c47e78f0cce39c0703f8cf"
+    },
+    "mmproj-Qwen3.5-0.8B-Q8_0.gguf": {
+      "size_bytes": 115923616,
+      "sha256": "6c956be1be0cedf25f0c0452c0ec3d084608a5207ffca064f28ced88ace4d84d"
+    }
+  },
+  "capabilities": {
+    "streaming": true,
+    "languages": ["zh", "en"],
+    "voice_clone": false,
+    "input_modalities": ["text", "image"]
+  },
+  "defaults": {
+    "num_threads": 4,
+    "context_size": 8192,
+    "provider": "cpu"
+  },
+  "runtime_options_schema": {},
+  "resources": {
+    "disk_mb": 648
+  },
+  "license": "Apache-2.0"
+}

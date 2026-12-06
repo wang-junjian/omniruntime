@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -88,6 +89,101 @@ func TestModelListAndDetail(t *testing.T) {
 	if detail.Manifest.ID != "a-model" {
 		t.Errorf("detail ID = %q", detail.Manifest.ID)
 	}
+}
+
+func TestCreateAndUpdateModelManifest(t *testing.T) {
+	fixture := newAPIFixture(t, []manifest.Manifest{writableManifest("a-model")}, "http://127.0.0.1", false, 8)
+	item := writableManifest("b-model")
+	response := request(t, http.MethodPost, fixture.server.URL+"/api/models", manifestBody(t, item))
+	assertJSONResponse(t, response, http.StatusCreated)
+	var created model.ModelView
+	decodeResponse(t, response, &created)
+	if created.Manifest.ID != "b-model" || created.Manifest.Name != "Test model" {
+		t.Fatalf("created model = %+v", created.Manifest)
+	}
+	persisted, err := manifest.LoadDir(fixture.manifestDir)
+	if err != nil || len(persisted) != 1 || persisted[0].ID != "b-model" {
+		t.Fatalf("persisted manifests = %+v, error = %v", persisted, err)
+	}
+
+	item.Name = "Updated model"
+	item.Defaults = map[string]json.RawMessage{"context_size": json.RawMessage(`4096`)}
+	response = request(t, http.MethodPut, fixture.server.URL+"/api/models/b-model", manifestBody(t, item))
+	assertJSONResponse(t, response, http.StatusOK)
+	var updated model.ModelView
+	decodeResponse(t, response, &updated)
+	if updated.Manifest.Name != "Updated model" || string(updated.Manifest.Defaults["context_size"]) != "4096" {
+		t.Errorf("updated model = %+v", updated.Manifest)
+	}
+	persisted, err = manifest.LoadDir(fixture.manifestDir)
+	if err != nil || len(persisted) != 1 || persisted[0].Name != "Updated model" {
+		t.Fatalf("updated manifest on disk = %+v, error = %v", persisted, err)
+	}
+
+	response = request(t, http.MethodPost, fixture.server.URL+"/api/models", manifestBody(t, item))
+	assertAPIError(t, response, http.StatusConflict, "model_already_exists", "b-model")
+	mismatched := item
+	mismatched.ID = "other-model"
+	response = request(t, http.MethodPut, fixture.server.URL+"/api/models/b-model", manifestBody(t, mismatched))
+	assertAPIError(t, response, http.StatusBadRequest, "invalid_request", "b-model")
+	invalid := item
+	invalid.Name = "  "
+	response = request(t, http.MethodPut, fixture.server.URL+"/api/models/b-model", manifestBody(t, invalid))
+	assertAPIError(t, response, http.StatusBadRequest, "invalid_request", "b-model")
+	response = request(t, http.MethodPut, fixture.server.URL+"/api/models/missing", manifestBody(t, writableManifest("missing")))
+	assertAPIError(t, response, http.StatusNotFound, "model_not_found", "missing")
+
+	createdTask := operationRequest(t, fixture.server.URL+"/api/models/download", http.MethodPost, map[string]string{"model_id": "a-model"}, http.StatusAccepted)
+	response = request(t, http.MethodPut, fixture.server.URL+"/api/models/a-model", manifestBody(t, writableManifest("a-model")))
+	assertAPIError(t, response, http.StatusConflict, "task_conflict", "a-model")
+	if _, err := fixture.tasks.Cancel(createdTask.ID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestImportModelFromRepositoryURL(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/models/org/imported" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"id":"org/imported","sha":"fixed-revision","siblings":[{"rfilename":"model-Q4_K_M.gguf","size":3,"lfs":{"size":3,"sha256":%q}}]}`, strings.Repeat("a", 64))
+	}))
+	defer upstream.Close()
+	fixture := newAPIFixture(t, nil, upstream.URL, false, 8)
+	response := request(t, http.MethodPost, fixture.server.URL+"/api/models/import", strings.NewReader(`{"url":`+strconv.Quote(upstream.URL+"/org/imported")+`}`))
+	assertJSONResponse(t, response, http.StatusCreated)
+	var created model.ModelView
+	decodeResponse(t, response, &created)
+	if created.Manifest.ID != "imported-q4_k_m-gguf" || created.Manifest.Source.Revision != "fixed-revision" || len(created.Manifest.Files) != 1 {
+		t.Errorf("imported model = %+v", created.Manifest)
+	}
+	persisted, err := manifest.LoadDir(fixture.manifestDir)
+	if err != nil || len(persisted) != 1 || persisted[0].ID != created.Manifest.ID {
+		t.Fatalf("persisted import = %+v, error = %v", persisted, err)
+	}
+	response = request(t, http.MethodPost, fixture.server.URL+"/api/models/import", strings.NewReader(`{"url":"https://example.com/org/model"}`))
+	assertAPIError(t, response, http.StatusUnprocessableEntity, "capability_unsupported", "")
+}
+
+func writableManifest(id string) manifest.Manifest {
+	item := fixtureManifest(id)
+	item.Capabilities.Languages = []string{"zh"}
+	item.Defaults = map[string]json.RawMessage{}
+	item.RuntimeOptionsSchema = map[string]manifest.RuntimeOptionSchema{}
+	item.Resources = manifest.Resources{DiskMB: 1}
+	item.License = "MIT"
+	return item
+}
+
+func manifestBody(t *testing.T, item manifest.Manifest) io.Reader {
+	t.Helper()
+	encoded, err := json.Marshal(item)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return bytes.NewReader(encoded)
 }
 
 func TestModelDetailReportsVerifiedAndFailedFiles(t *testing.T) {
@@ -263,8 +359,8 @@ func TestHTTPErrorsAndMethods(t *testing.T) {
 		allow   string
 	}{
 		{name: "model not found", method: http.MethodGet, path: "/api/models/missing", status: 404, code: "model_not_found", modelID: "missing"},
-		{name: "list method", method: http.MethodPost, path: "/api/models", status: 405, code: "method_not_allowed", allow: http.MethodGet},
-		{name: "detail methods", method: http.MethodPut, path: "/api/models/a-model", status: 405, code: "method_not_allowed", allow: "GET, DELETE"},
+		{name: "list method", method: http.MethodPut, path: "/api/models", status: 405, code: "method_not_allowed", allow: "GET, POST"},
+		{name: "detail methods", method: http.MethodPatch, path: "/api/models/a-model", status: 405, code: "method_not_allowed", allow: "GET, PUT, DELETE"},
 		{name: "download method", method: http.MethodGet, path: "/api/models/download", status: 405, code: "method_not_allowed", allow: http.MethodPost},
 		{name: "task list method", method: http.MethodPost, path: "/api/tasks", status: 405, code: "method_not_allowed", allow: http.MethodGet},
 		{name: "cancel method", method: http.MethodGet, path: "/api/tasks/some-id/cancel", status: 405, code: "method_not_allowed", allow: http.MethodPost},
@@ -272,7 +368,7 @@ func TestHTTPErrorsAndMethods(t *testing.T) {
 		{name: "unimplemented search is not successful", method: http.MethodGet, path: "/api/models/search", status: 404, code: "model_not_found", modelID: "search"},
 		{name: "load with invalid JSON", method: http.MethodPost, path: "/api/models/a-model/load", status: 400, code: "invalid_request", modelID: "a-model"},
 		{name: "invalid chat request", method: http.MethodPost, path: "/v1/chat/completions", status: 400, code: "invalid_request"},
-		{name: "planned audio stream is not registered", method: http.MethodGet, path: "/v1/audio/stream", status: 404, code: "route_not_found"},
+		{name: "audio stream requires websocket upgrade", method: http.MethodGet, path: "/v1/audio/stream", status: 400, code: "invalid_request"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -520,6 +616,7 @@ type apiFixture struct {
 	artifactRoot string
 	runtimeRoot  string
 	modelDir     string
+	manifestDir  string
 }
 
 func newAPIFixture(t *testing.T, manifests []manifest.Manifest, upstream string, start bool, capacity int) apiFixture {
@@ -548,7 +645,8 @@ func newAPIFixtureWithRegistry(t *testing.T, registry *model.Registry, modelDir,
 	if err != nil {
 		t.Fatal(err)
 	}
-	service := control.New(registry, manager, runtimeManager, artifacts, downloader, modelDir)
+	manifestDir := t.TempDir()
+	service := control.New(registry, manager, runtimeManager, artifacts, downloader, modelDir, manifestDir)
 	if start {
 		if err := manager.Start(context.Background(), service); err != nil {
 			t.Fatal(err)
@@ -561,7 +659,7 @@ func newAPIFixtureWithRegistry(t *testing.T, registry *model.Registry, modelDir,
 		_ = runtimeManager.Close(context.Background())
 		manager.Close()
 	})
-	return apiFixture{server: server, handler: handler, tasks: manager, runtime: runtimeManager, artifactRoot: artifacts.Root(), runtimeRoot: runtimeRoot, modelDir: modelDir}
+	return apiFixture{server: server, handler: handler, tasks: manager, runtime: runtimeManager, artifactRoot: artifacts.Root(), runtimeRoot: runtimeRoot, modelDir: modelDir, manifestDir: manifestDir}
 }
 
 func request(t *testing.T, method, url string, body io.Reader) *http.Response {

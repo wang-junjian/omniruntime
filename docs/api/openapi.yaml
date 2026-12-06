@@ -78,6 +78,82 @@ paths:
           $ref: "#/components/responses/MethodNotAllowed"
         "500":
           $ref: "#/components/responses/InternalError"
+    post:
+      tags: [models]
+      operationId: createModel
+      summary: 创建模型配置
+      description: 严格校验完整 manifest，原子写入 <id>.json 并立即加入模型注册表。模型 ID 或同名文件已存在时返回 409。
+      x-implementation-status: implemented
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/Manifest"
+      responses:
+        "201":
+          description: 已创建模型配置
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ModelView"
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/models/import:
+    post:
+      tags: [models]
+      operationId: importModel
+      summary: 从仓库地址自动识别并添加模型
+      description: 读取 Hugging Face 或 ModelScope 公开仓库元数据，自动识别 GGUF LLM、SenseVoice/Kokoro ONNX 和 VoxCPM2 MLX，生成 revision、能力、文件大小与 SHA-256 配置并原子落盘。GGUF 自动选择量化文件和 mmproj；ONNX/MLX 按当前后端所需根目录布局生成完整文件清单。普通 Git 辅助文件缺少 SHA-256 时会下载小文件计算校验值。其他架构或布局返回明确的不支持原因，不创建配置。
+      x-implementation-status: implemented
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [url]
+              properties:
+                url:
+                  type: string
+                  format: uri
+                  description: 仓库首页或受支持的 GGUF、ONNX、Safetensors 模型文件页面地址
+      responses:
+        "201":
+          description: 已自动识别并创建模型配置
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ModelView"
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "404":
+          description: 模型仓库不存在或不可访问
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "422":
+          description: 仓库格式、能力或完整性元数据不受支持
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "502":
+          $ref: "#/components/responses/UpstreamError"
+        "500":
+          $ref: "#/components/responses/InternalError"
   /api/models/{id}:
     parameters:
       - $ref: "#/components/parameters/ModelID"
@@ -97,6 +173,35 @@ paths:
           $ref: "#/components/responses/ModelNotFound"
         "405":
           $ref: "#/components/responses/MethodNotAllowed"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    put:
+      tags: [models]
+      operationId: updateModel
+      summary: 更新模型配置
+      description: 完整替换 manifest，路径 ID 必须与 manifest.id 相同。活动任务执行期间或模型加载、卸载期间禁止修改。
+      x-implementation-status: implemented
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/Manifest"
+      responses:
+        "200":
+          description: 已更新模型配置
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ModelView"
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "404":
+          $ref: "#/components/responses/ModelNotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "409":
+          $ref: "#/components/responses/Conflict"
         "500":
           $ref: "#/components/responses/InternalError"
     delete:
@@ -497,31 +602,31 @@ paths:
     get:
       tags: [audio]
       operationId: streamAudio
-      summary: 建立自定义流式语音管道
+      summary: 建立自定义 GGUF LLM 文本流
       description: |
-        后续自定义 WebSocket 契约，不声称兼容 OpenAI Realtime。
-        客户端通过 GET 发起 WebSocket Upgrade。连接后的 `start` JSON 文本帧声明模型和 `runtime_options`。
-        其他 JSON 控制帧支持 `cancel` 和 credit 更新。二进制帧传输音频，控制帧描述帧顺序和终态。
-        服务端按 credit 限制未确认输出，额度不足时暂停发送，避免无限缓冲。
-      x-implementation-status: planned
+        使用 `omniruntime.v1` 子协议，不兼容 OpenAI Realtime。当前只支持 GGUF LLM，不把非流式 ASR/TTS 包装成原生流。
+        客户端首先发送 `start` JSON 文本帧。字段为 type、protocol_version、request_id、idempotency_key、model、capability、input、standard_options、runtime_options、deadlines 和 initial_credit_bytes。
+        protocol_version 固定为 `1.0`，capability 固定为 `llm`。input 只包含 messages。standard_options 支持 temperature、top_p、max_tokens 和 stop。runtime_options 只接受 null 或空对象。
+        request_id 是 UUID，idempotency_key 必须与其相同。model 是 manifest ID，不是实例 ID。deadlines 包含 1 至 600000 ms 的 queue_timeout_ms 和 inference_timeout_ms，服务端采用客户端值与自身配置中的较短值。
+        初始和未偿 Credit 上限均为 16777216 字节。文本帧上限为 1 MiB。Credit 不足时暂停输出，持续 10 秒返回 backpressure_timeout。
+        服务端按 accepted、text_delta、completed 或 error 的顺序发送文本帧。sequence 从 1 连续递增。completed.output 包含 finish_reason、空 artifacts 和空 usage，metrics 包含 queue_ms、inference_ms 和 time_to_first_output_ms。
+        accepted 返回真实 model_instance_id。credit 帧增加 additional_bytes，cancel 帧取消请求。两种控制帧都必须匹配 protocol_version、request_id 和 model_instance_id。
+        completed 或 error 后以 1000 关闭。协议关闭码为 4000 版本错误、4001 帧或顺序错误、4002 帧或 Credit 超限、4003 start 超时。
+        完整示例和生命周期约束见 docs/worker-protocol.md 第 15 节。
+      x-implementation-status: implemented
       responses:
         "101":
-          description: WebSocket Upgrade 成功，随后使用 JSON 控制帧和二进制音频帧
+          description: WebSocket Upgrade 成功，随后使用 JSON 文本控制和增量帧
         "400":
           $ref: "#/components/responses/InvalidRequest"
-        "404":
-          $ref: "#/components/responses/ModelNotFound"
-        "409":
-          $ref: "#/components/responses/Conflict"
-        "503":
-          $ref: "#/components/responses/Unavailable"
   /v1/chat/completions:
     post:
       tags: [openai]
       operationId: createChatCompletion
       summary: 创建流式聊天补全
       description: |
-        OpenAI 兼容 GGUF LLM 流式聊天。当前只接受 `stream: true` 和 UTF-8 JSON，请求体最大 1 MiB。
+        OpenAI 兼容 GGUF LLM 流式聊天。当前只接受 `stream: true` 和 UTF-8 JSON，请求体最大 16 MiB。
+        多模态模型的 user content 可包含文本和 PNG/JPEG base64 data URL 图片。
         重复键、未知字段、尾随 JSON、无效 UTF-8、NUL 和显式 null 返回 `invalid_request`。
         `runtime_options` 只接受缺省、null 或空对象。工具、多模态和其他已知但未实现字段返回 `capability_unsupported`。
         成功响应按上游顺序发送公开 chunk。首 chunk 的 role 为 assistant，content 为空字符串。
@@ -551,7 +656,7 @@ paths:
             text/event-stream:
               schema:
                 type: string
-                example: "data: {\"id\":\"chatcmpl-3e6be04e-b9b0-4c46-a20f-a914edcf533b\",\"object\":\"chat.completion.chunk\",\"created\":1796480416,\"model\":\"qwen2.5-0.5b-instruct-q4_k_m-gguf\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n"
+                example: "data: {\"id\":\"chatcmpl-3e6be04e-b9b0-4c46-a20f-a914edcf533b\",\"object\":\"chat.completion.chunk\",\"created\":1796480416,\"model\":\"qwen3.5-0.8b-q4_0-gguf\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n"
         "400":
           $ref: "#/components/responses/InvalidRequest"
         "404":
@@ -709,6 +814,13 @@ components:
           minItems: 1
           items:
             $ref: "#/components/schemas/Voice"
+        input_modalities:
+          type: array
+          description: LLM 声明支持的输入模态；多模态 GGUF 必须同时包含 text 和 image。
+          uniqueItems: true
+          items:
+            type: string
+            enum: [text, image]
     Voice:
       type: object
       additionalProperties: false
@@ -1055,6 +1167,26 @@ components:
           type: [object, "null"]
           maxProperties: 0
           description: 当前只接受缺省、null 或空对象。
+    ChatContentPart:
+      type: object
+      additionalProperties: false
+      required: [type]
+      properties:
+        type:
+          type: string
+          enum: [text, image_url]
+        text:
+          type: string
+          description: type 为 text 时必填。
+        image_url:
+          type: object
+          additionalProperties: false
+          required: [url]
+          properties:
+            url:
+              type: string
+              description: PNG 或 JPEG 的 base64 data URL；单张解码后最大 12 MiB。
+          description: type 为 image_url 时必填，只允许 user 消息。
     ChatMessage:
       type: object
       additionalProperties: false
@@ -1064,8 +1196,14 @@ components:
           type: string
           enum: [system, developer, user, assistant]
         content:
-          type: string
-          description: 只接受文本。全部消息的 content 不能都为空白。
+          oneOf:
+            - type: string
+            - type: array
+              minItems: 1
+              maxItems: 16
+              items:
+                $ref: "#/components/schemas/ChatContentPart"
+          description: 文本字符串，或文本与图片 content part 数组。图片只可用于声明 image 输入能力的模型。
     ChatCompletionRequest:
       type: object
       additionalProperties: false

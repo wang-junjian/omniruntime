@@ -27,6 +27,7 @@ export interface Manifest {
     streaming: boolean;
     languages: string[];
     voice_clone: boolean;
+    input_modalities?: ("text" | "image")[];
     voices?: { id: string; speaker_id: number }[];
   };
   defaults: Record<string, JsonValue>;
@@ -111,6 +112,14 @@ function isCapabilities(value: unknown): value is Manifest["capabilities"] {
     !value.languages.every((language) => typeof language === "string" && language.length > 0) ||
     new Set(value.languages).size !== value.languages.length ||
     typeof value.voice_clone !== "boolean"
+  ) {
+    return false;
+  }
+  if (
+    value.input_modalities !== undefined &&
+    (!Array.isArray(value.input_modalities) ||
+      !value.input_modalities.every((modality) => modality === "text" || modality === "image") ||
+      new Set(value.input_modalities).size !== value.input_modalities.length)
   ) {
     return false;
   }
@@ -267,6 +276,33 @@ function isModelListResponse(value: unknown): value is ModelListResponse {
 export async function fetchModels(): Promise<ModelListResponse> {
   const payload = await requestJSON("/api/models");
   if (!isModelListResponse(payload)) {
+    throw new Error("服务返回了无法识别的模型数据。");
+  }
+  return payload;
+}
+
+export async function createModel(manifest: Manifest): Promise<ModelView> {
+  const payload = await requestJSON("/api/models", { method: "POST", body: JSON.stringify(manifest) });
+  if (!isModelView(payload)) {
+    throw new Error("服务返回了无法识别的模型数据。");
+  }
+  return payload;
+}
+
+export async function importModel(url: string): Promise<ModelView> {
+  const payload = await requestJSON("/api/models/import", { method: "POST", body: JSON.stringify({ url }) });
+  if (!isModelView(payload)) {
+    throw new Error("服务返回了无法识别的模型数据。");
+  }
+  return payload;
+}
+
+export async function updateModel(id: string, manifest: Manifest): Promise<ModelView> {
+  const payload = await requestJSON(`/api/models/${encodeURIComponent(id)}`, {
+    method: "PUT",
+    body: JSON.stringify(manifest),
+  });
+  if (!isModelView(payload)) {
     throw new Error("服务返回了无法识别的模型数据。");
   }
   return payload;

@@ -1,10 +1,22 @@
 // Package llama implements the HTTP and SSE boundary of one llama-server endpoint.
 package llama
 
-// Message is one text message accepted by llama-server.
+// ImageURL identifies one inline image accepted by llama-server.
+type ImageURL struct {
+	URL string `json:"url"`
+}
+
+// ContentPart is one OpenAI-compatible text or inline-image content part.
+type ContentPart struct {
+	Type     string    `json:"type"`
+	Text     string    `json:"text,omitempty"`
+	ImageURL *ImageURL `json:"image_url,omitempty"`
+}
+
+// Message is one validated text or multimodal message accepted by llama-server.
 type Message struct {
 	Role    string `json:"role"`
-	Content string `json:"content"`
+	Content any    `json:"content"`
 }
 
 // ChatRequest is the upstream-only streaming chat DTO.

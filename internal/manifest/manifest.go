@@ -38,6 +38,13 @@ const (
 	RuntimeMLX  Runtime = "mlx"
 )
 
+const (
+	LayoutGGUFSingleFile = "gguf-single-file"
+	LayoutGGUFMultimodal = "gguf-multimodal"
+	InputText            = "text"
+	InputImage           = "image"
+)
+
 // OptionType is the supported runtime option JSON type.
 type OptionType string
 
@@ -71,10 +78,16 @@ type Voice struct {
 
 // Capabilities describes details that are true for the selected implementation.
 type Capabilities struct {
-	Streaming  bool     `json:"streaming"`
-	Languages  []string `json:"languages"`
-	VoiceClone bool     `json:"voice_clone"`
-	Voices     []Voice  `json:"voices,omitempty"`
+	Streaming       bool     `json:"streaming"`
+	Languages       []string `json:"languages"`
+	VoiceClone      bool     `json:"voice_clone"`
+	InputModalities []string `json:"input_modalities,omitempty"`
+	Voices          []Voice  `json:"voices,omitempty"`
+}
+
+// SupportsInput reports whether the selected implementation accepts a modality.
+func (c Capabilities) SupportsInput(modality string) bool {
+	return slices.Contains(c.InputModalities, modality)
 }
 
 // Resources contains verified resource requirements. RAMMB zero means unspecified.
@@ -208,8 +221,16 @@ func (m Manifest) validate() error {
 	if len(m.Files) == 0 {
 		return errors.New("files is required and must not be empty")
 	}
-	if m.Layout == "gguf-single-file" && (len(m.Files) != 1 || path.Ext(m.Files[0]) != ".gguf") {
+	if m.Layout == LayoutGGUFSingleFile && (len(m.Files) != 1 || path.Ext(m.Files[0]) != ".gguf") {
 		return errors.New("gguf-single-file layout requires exactly one .gguf file")
+	}
+	if m.Layout == LayoutGGUFMultimodal {
+		if m.Capability != CapabilityLLM || m.Runtime != RuntimeGGUF || len(m.Files) != 2 || path.Ext(m.Files[0]) != ".gguf" || path.Ext(m.Files[1]) != ".gguf" {
+			return errors.New("gguf-multimodal layout requires an LLM GGUF model and one mmproj .gguf file")
+		}
+		if !m.Capabilities.SupportsInput(InputText) || !m.Capabilities.SupportsInput(InputImage) {
+			return errors.New("gguf-multimodal capabilities.input_modalities must contain text and image")
+		}
 	}
 	seenFiles := make(map[string]struct{}, len(m.Files))
 	for _, file := range m.Files {
@@ -251,6 +272,19 @@ func (m Manifest) validate() error {
 			return fmt.Errorf("duplicate language %q", language)
 		}
 		seenLanguages[language] = struct{}{}
+	}
+	seenModalities := make(map[string]struct{}, len(m.Capabilities.InputModalities))
+	for _, modality := range m.Capabilities.InputModalities {
+		if modality != InputText && modality != InputImage {
+			return fmt.Errorf("unsupported input modality %q", modality)
+		}
+		if _, exists := seenModalities[modality]; exists {
+			return fmt.Errorf("duplicate input modality %q", modality)
+		}
+		seenModalities[modality] = struct{}{}
+	}
+	if m.Layout != LayoutGGUFMultimodal && len(m.Capabilities.InputModalities) != 0 {
+		return errors.New("capabilities.input_modalities is only valid for gguf-multimodal")
 	}
 	if m.Capability == CapabilityTTS && len(m.Capabilities.Voices) == 0 {
 		return errors.New("TTS capabilities.voices must declare at least one voice")
@@ -379,6 +413,7 @@ func (m Manifest) Clone() Manifest {
 	if clone.Capabilities.Languages == nil {
 		clone.Capabilities.Languages = []string{}
 	}
+	clone.Capabilities.InputModalities = slices.Clone(m.Capabilities.InputModalities)
 	clone.Capabilities.Voices = slices.Clone(m.Capabilities.Voices)
 	clone.Defaults = cloneRawMap(m.Defaults)
 	if clone.Defaults == nil {

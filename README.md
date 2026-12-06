@@ -1,8 +1,8 @@
 # OmniRuntime
 
-OmniRuntime 是本机 AI 模型运行时。当前实现阶段 0 契约、阶段 1 基础骨架、阶段 2 模型管理、阶段 3 真实 ASR 闭环、阶段 4 Kokoro TTS、阶段 5 GGUF LLM 和阶段 6 MLX TTS。
+OmniRuntime 是本机 AI 模型运行时。当前实现阶段 0 契约、阶段 1 基础骨架、阶段 2 模型管理、阶段 3 真实 ASR 闭环、阶段 4 Kokoro TTS、阶段 5 GGUF LLM、阶段 6 MLX TTS 和阶段 7 自定义流式管道。
 
-服务可以读取真实 manifest，校验文件大小和 SHA-256，从 Hugging Face 或 ModelScope 下载固定 revision 文件，管理异步下载/加载/卸载/删除任务，并通过 SSE 发布进度。已加载的 ONNX ASR/TTS 模型通过独立 Go+cgo worker 调用 sherpa-onnx C API，VoxCPM2 MLX 通过独立 Python worker 调用 MLX，二者复用 `POST /v1/audio/transcriptions`、`POST /v1/audio/speech` 和带 WAV 上传/播放的 Playground。主服务直接监督真实 llama-server，通过 `POST /v1/chat/completions` 提供 `stream:true` SSE。
+服务可以读取真实 manifest，校验文件大小和 SHA-256，从 Hugging Face 或 ModelScope 下载固定 revision 文件，管理异步下载/加载/卸载/删除任务，并通过 SSE 发布进度。已加载的 ONNX ASR/TTS 模型通过独立 Go+cgo worker 调用 sherpa-onnx C API，VoxCPM2 MLX 通过独立 Python worker 调用 MLX，二者复用 `POST /v1/audio/transcriptions`、`POST /v1/audio/speech` 和带 WAV 上传/播放的 Playground。主服务直接监督真实 llama-server，通过 `POST /v1/chat/completions` 提供 `stream:true` SSE，并通过 `GET /v1/audio/stream` 提供带 Credit 背压的 WebSocket 文本流。
 
 未配置真实后端时模型管理仍可用，load 返回 `worker_unavailable`。fixture worker 和独立 fixture llama-server 仅用于离线验收，返回带 `FIXTURE` 的确定性文本、测试 WAV 或流式聊天增量。
 
@@ -20,7 +20,8 @@ internal/worker       worker HTTP 协议、client 和服务器
 internal/llama        llama-server UNIX socket HTTP 和严格上游 SSE
 internal/artifact     UUID 输入/输出 artifact、完整性校验和输出租约
 internal/wav          严格 PCM WAV 解码、流式检查和 writer
-internal/httpapi      REST 和 SSE 路由
+internal/httpapi      REST、SSE 和公开 WebSocket 会话
+internal/websocket    RFC 6455 握手、分片和控制帧
 workers/mlx-python    VoxCPM2 MLX Python worker 与 fixture
 models/manifests      模型 manifest
 docs                  设计、worker 协议和 OpenAPI
@@ -52,7 +53,7 @@ python3.12 -m venv .venv-mlx
 scripts/run-local.sh
 ```
 
-脚本会准备 `third_party/sherpa-onnx/` 和 `third_party/llama.cpp/`，构建 `bin/omniruntime-worker` 和 `bin/omniruntime`，安装 Web 依赖并构建 standalone，然后启动 Go 和 Web。首次运行需要从公网下载 sherpa-onnx 和 llama.cpp b13007。启动不会下载或加载模型，只准备真实 ASR/TTS/LLM 推理能力。请在 UI 中下载并加载模型。
+脚本会准备 `third_party/sherpa-onnx/` 和 `third_party/llama.cpp/`，构建 `bin/omniruntime-worker` 和 `bin/omniruntime`，安装 Web 依赖并构建 standalone，然后启动 Go 和 Web。首次运行需要从公网下载 sherpa-onnx 和 llama.cpp b13024。启动不会下载或加载模型，只准备真实 ASR/TTS/LLM 推理能力。请在 UI 中下载并加载模型。
 
 打开 `http://127.0.0.1:3000`。Go 默认监听 `127.0.0.1:8080`。可通过 `OMNIRUNTIME_GO_PORT` 和 `OMNIRUNTIME_WEB_PORT` 修改端口。脚本会用对应的 `OMNIRUNTIME_API_URL` 构建 Web，因此修改 Go 端口后无需手动修正 rewrites。
 
@@ -134,7 +135,7 @@ OMNIRUNTIME_API_URL=http://127.0.0.1:8080 pnpm dev
 
 打开 `http://127.0.0.1:3000`。
 
-- **我的模型**创建下载、加载、卸载和删除任务，显示活动任务进度、文件校验、运行状态和真实错误。支持 ONNX ASR/TTS、GGUF LLM 与 MLX TTS，GGUF 模型标记 `stream:true 聊天`。
+- **我的模型**只需粘贴 Hugging Face 或 ModelScope 仓库地址即可自动识别并添加 GGUF、ONNX 或 MLX 模型。当前支持 GGUF LLM、SenseVoice/Kokoro ONNX 和 VoxCPM2 MLX，自动选择量化文件、mmproj 或后端所需根目录文件，生成 revision、能力、许可证、文件大小与 SHA-256 配置；不支持的架构或布局会显示具体原因。每个模型以独立卡片展示下载与运行状态、文件信息和可复制的 OpenAI 兼容调用示例。高级编辑仍可维护完整 manifest，保存原子写入 `<id>.json` 并立即刷新注册表；活动任务或已加载模型禁止编辑。页面也可创建下载、加载、卸载和删除任务，显示活动任务进度、文件校验和真实错误。
 - **任务**列出持久化任务，支持取消 queued 或 running 任务。
 - **Playground**的 ASR 区域向已加载实例上传 16 kHz 单声道 16-bit PCM WAV，显示文本和实测耗时。独立 TTS 区域读取 manifest voices，提交最多 4096 code point 的文本和 speed，播放 WAV 并显示 output audio、queue、inference、total、实现和实例。Kokoro 接受 0.25 至 4 的 speed，VoxCPM2 当前只接受 1。
 - 下载源缺省时选择唯一可用源。两个源都存在时使用 Hugging Face。
@@ -143,6 +144,10 @@ OMNIRUNTIME_API_URL=http://127.0.0.1:8080 pnpm dev
 浏览器只请求同源地址。Next.js rewrites 将 `/api/*`、`/v1/*`、`/healthz` 和 `/readyz` 转发到 `OMNIRUNTIME_API_URL`。standalone rewrites 在构建时固化。Go 地址变化后重新构建 Web。
 
 ## API 操作
+
+`POST /api/models/import` 接受 `{"url":"https://huggingface.co/org/model"}`，自动读取公开仓库元数据并创建 GGUF、ONNX 或 MLX 模型配置。支持 Hugging Face 与 ModelScope 仓库首页和受支持的模型文件地址：GGUF LLM 优先选择 Q4_K_M，存在 mmproj 时声明图像与文本输入；ONNX 识别 SenseVoice ASR 与 Kokoro TTS 的 sherpa-onnx 根目录布局；MLX 识别 VoxCPM2 TTS 的五个必需文件。Hugging Face 普通 Git 辅助文件没有 SHA-256 时，会下载不超过 16 MiB 的必需小文件并计算校验值，不会下载大型权重。缺少必需文件、布局不受支持或无法安全生成校验值时返回 422 `capability_unsupported`，不会留下不完整配置。
+
+`POST /api/models` 接受完整 Manifest 并返回 201 ModelView，用于高级创建。`PUT /api/models/{id}` 完整更新配置并返回 200 ModelView，路径 ID 必须与 `manifest.id` 相同。创建、导入和更新都会严格校验并原子写入 manifest 文件；重复 ID 返回 409 `model_already_exists`，活动任务或未卸载模型返回 409。详细字段见 `docs/api/openapi.yaml`。
 
 创建 Hugging Face 下载任务。
 
@@ -206,23 +211,29 @@ curl -X POST http://127.0.0.1:8080/v1/audio/speech \
 
 speech 请求严格拒绝重复键、未知字段和尾随 JSON。input 必须非空白、无 NUL 且不超过 4096 个 Unicode code point。voice 当前只接受 manifest 声明的 `default`。speed 缺省为 1，显式 null 无效。成功响应是 `audio/wav`，指标、实现和 SHA-256 位于 `X-OmniRuntime-*` 响应头。输出文件在响应结束或写失败后清理，不把 WAV 全量读入主服务内存。
 
-加载 Qwen GGUF 后请求真实流式聊天。
+加载 Qwen3.5 或 MiniCPM-V 多模态 GGUF 后请求真实流式聊天。
 
 ```sh
-curl -i -X POST http://127.0.0.1:8080/api/models/qwen2.5-0.5b-instruct-q4_k_m-gguf/load \
+curl -i -X POST http://127.0.0.1:8080/api/models/qwen3.5-0.8b-q4_0-gguf/load \
   -H 'Content-Type: application/json' \
   --data '{}'
 
 curl -N -X POST http://127.0.0.1:8080/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  --data '{"model":"qwen2.5-0.5b-instruct-q4_k_m-gguf","messages":[{"role":"user","content":"你好"}],"stream":true,"max_tokens":128}'
+  --data '{"model":"qwen3.5-0.8b-q4_0-gguf","messages":[{"role":"user","content":"你好"}],"stream":true,"max_tokens":128}'
 ```
 
-chat 请求体最大 1 MiB，只支持显式 `stream:true`。messages 包含 1 至 64 个文本消息，temperature 范围为 0 至 2，top_p 范围为 0 至 1，max_tokens 是不超过 int32 上限的正整数，stop 是一个非空字符串或最多四个非空字符串。工具、多模态、非流式和其他未实现字段返回 `capability_unsupported`。
+chat 请求体最大 16 MiB，只支持显式 `stream:true`。messages 包含 1 至 64 个消息；纯文本 content 使用字符串，多模态 user content 使用 text 与 image_url part 数组。图片使用 PNG/JPEG base64 data URL，单张解码后不超过 12 MiB，且只有 manifest 声明 `input_modalities:["text","image"]` 的模型会接受。temperature 范围为 0 至 2，top_p 范围为 0 至 1，max_tokens 是不超过 int32 上限的正整数，stop 是一个非空字符串或最多四个非空字符串。工具、非流式和其他未实现字段返回 `capability_unsupported`。
+
+Playground 的“文本与图像对话”区域支持选择已加载 GGUF LLM、附加 PNG/JPEG 图片、预览、取消和流式显示回答。两款多模态模型的主权重与 mmproj 均下载到默认 `data/models/<model-id>/`，只有全部文件通过固定大小和 SHA-256 校验后才会显示为已下载。
 
 成功响应首 chunk 包含 `role:"assistant"` 和 `content:""`。内容增量保持上游顺序，成功终态为 finish chunk、唯一 `data: [DONE]` 和 EOF。主服务固定公开 ID、created 和 model，不转发上游 `system_fingerprint`、timings 或 usage。HTTP 200 后错误只发送一个 error data 帧，不发送 `[DONE]`。每次写出后 Flush，写期限为 10 秒。
 
 LLM 固定一个执行槽。正常 `[DONE]` 前，以及取消、超时和写失败后的后台清理，都会通过私有 UNIX socket 的 `GET /slots` 确认唯一槽 `is_processing=false`。客户端断开只表示 HTTP 请求结束，不表示原生生成已经停止。
+
+已加载的 GGUF LLM 也可以连接 `ws://127.0.0.1:8080/v1/audio/stream`，子协议为 `omniruntime.v1`。客户端发送 `start` 后接收 `accepted`、多个 `text_delta` 和一个 `completed` 或 `error`。`start` 使用 manifest model 和 chat messages，支持文本、多模态 content 以及 chat 的 temperature、top_p、max_tokens 和 stop。Credit 按 UTF-8 字节数限制未确认输出，额度不足时暂停拉取上游。`credit` 和 `cancel` 控制帧必须匹配 accepted 中的请求和实例 ID。
+
+公开文本帧上限为 16 MiB，初始和未偿 Credit 上限为 16 MiB，背压和写 deadline 均为 10 秒。客户端 deadlines 可取 1 至 600000 ms，服务端采用客户端值与自身配置中的较短值。当前只支持 GGUF LLM 文本输出，不接收音频二进制帧，也不把非流式 ASR/TTS 包装成原生流。完整 JSON 示例见 `docs/worker-protocol.md` 第 15 节。
 
 卸载模型。
 
@@ -241,7 +252,7 @@ curl -N http://127.0.0.1:8080/api/events
 以下路径仍为 planned，不会返回成功。
 
 - `GET /api/models/search`
-- 非流式聊天、Chat Playground 和自定义音频流
+- 非流式聊天、Chat Playground、流式 ASR/TTS、OpenAI Realtime 和 worker v1 `/v1/stream`
 
 完整契约见 `docs/api/openapi.yaml`。
 
@@ -267,7 +278,7 @@ scripts/verify.sh
 
 默认验收不访问公网，也不下载真实大模型。它执行 gofmt 检查、`go test ./...`、Python worker 语法与 6 个标准库单元测试、`go vet ./...`、Go、fixture worker 与 fixture llama-server 构建、`pnpm lint`、`pnpm build` 和 OpenAPI YAML 引用检查。
 
-Go 行为测试覆盖以下阶段 3/4/5/6 边界。
+Go 行为测试覆盖以下阶段 3/4/5/6/7 边界。
 
 - queue full、queue timeout 和 inference timeout 后的执行槽、输入和迟到输出清理时机。
 - worker crash、load 失败与取消后的 reap，以及调用方已取消的 unload 仍完成进程和请求清理。
@@ -278,6 +289,8 @@ Go 行为测试覆盖以下阶段 3/4/5/6 边界。
 - llama-server health/alias、真实/fixture 版本、原子进程记录、记录写失败 kill 加 Wait、重启身份核对和身份不符不误杀。
 - chat 首增量、两次同实例、queue full/timeout、首帧前后取消、总超时、写失败、崩溃和 fixture handler 退出前的槽保留。
 - 上游 SSE 任意 Read 分片、CRLF、多 data 行、初始 content:null、严格终态和 1 MiB 上限。
+- WebSocket Credit 暂停与恢复、背压超时、取消、断连、客户端 deadline、上游异常和槽复用。
+- RFC 6455 掩码、分片文本、Ping/Pong、非法帧、大小上限和扩展长度。
 
 脚本随后启动 Node 内置 HTTP 本地上游、真实 Go、ONNX/MLX fixture worker、独立 fixture llama-server 和 standalone 服务。集成测试覆盖以下行为。
 
@@ -289,6 +302,7 @@ Go 行为测试覆盖以下阶段 3/4/5/6 边界。
 - TTS fixture 下载和加载、两次同实例 24 kHz PCM16 WAV、严格 speech 参数错误、响应 SHA/指标和输出清理。
 - tiny MLX 下载、Python fixture 加载、两次同实例 48 kHz PCM16 WAV、卸载和输出清理。
 - tiny GGUF 下载、独立 fixture llama-server 加载、两次同实例 stream:true SSE、严格参数错误、首帧后取消、slots 收敛和槽复用。
+- 直接连接 Go 的 WebSocket 文本、连续序号、Credit 背压恢复、取消后的 queue_full 和同实例槽复用。
 - standalone Playground、同源 ASR multipart、ONNX/MLX TTS JSON/WAV 和 LLM 流式转发。
 - 模型页、任务页、同源 API 和 SSE 转发。
 - 404、405、Allow 头和删除时保留未知文件。
@@ -388,27 +402,32 @@ scripts/verify-real-onnx-tts.sh
 
 实际命令、运行结果和限制见 [阶段 4 验收记录](docs/acceptance/004-kokoro-tts.md)。
 
-## 真实 Qwen GGUF LLM 验收
+## 真实多模态 GGUF LLM 验收
 
-准备 llama.cpp b13007 固定 macOS arm64 归档。
+准备 llama.cpp b13024 固定 macOS arm64 归档。
 
 ```sh
 scripts/fetch-llama-cpp.sh
 ```
 
-fetch 脚本固定 commit `8f50b1db9a53059029f35bb6ae0084c01cee7b0b`、归档大小 17078784 字节和 SHA-256 `0b1f700ab0f40d4f147078c601a772503c4b70c02e93bff38b697917c6bbb60d`。归档根目录 `llama-b13007` 安装到 `third_party/llama.cpp/`，保留同目录动态库。
+fetch 脚本固定 commit `2ed8d0971bdc7b488dd58d21fd6ce1a0dc2b5737`、归档大小 17089101 字节和 SHA-256 `275b536fe986487c7f69520e4f1e7296069da98a462576ff74ea340c4ab42ad1`。归档根目录 `llama-b13024` 安装到 `third_party/llama.cpp/`，保留同目录动态库。
 
-单独运行真实 Qwen 验收。
+分别运行真实 Qwen3.5 和 MiniCPM-V 验收；下面复用默认模型目录，不重复下载或删除权重。
 
 ```sh
+OMNIRUNTIME_REAL_MODEL_DIR="$PWD/data/models" \
+scripts/verify-real-gguf-llm.sh
+
+OMNIRUNTIME_REAL_MODEL_DIR="$PWD/data/models" \
+OMNIRUNTIME_REAL_LLM_MODEL_ID=minicpm-v-4.7-1b-q4_k_m-gguf \
 scripts/verify-real-gguf-llm.sh
 ```
 
-如果模型已经下载，可通过 `OMNIRUNTIME_REAL_MODEL_DIR` 指定包含 `qwen2.5-0.5b-instruct-q4_k_m-gguf/` 的模型根目录。`OMNIRUNTIME_REAL_LLAMA_SERVER` 可覆盖 llama-server 路径，`OMNIRUNTIME_REAL_LLM_GO_PORT` 默认 18092。省略预置目录时脚本通过真实下载任务取得固定 revision GGUF。
+默认模型 ID 为 `qwen3.5-0.8b-q4_0-gguf`，可通过 `OMNIRUNTIME_REAL_LLM_MODEL_ID` 切换。`OMNIRUNTIME_REAL_MODEL_DIR` 指向包含对应模型 ID 子目录的模型根目录；省略时脚本通过真实下载任务取得固定 revision GGUF。`OMNIRUNTIME_REAL_LLAMA_SERVER` 可覆盖 llama-server 路径，`OMNIRUNTIME_REAL_LLM_GO_PORT` 默认 18092。
 
-脚本核对 491400032 字节和 manifest SHA-256，加载真实 llama-server，执行正常流、首增量后取消和第二次同实例流。取消检查通过进程记录中的短 UNIX socket 查询私有 `/slots`，要求唯一槽回到 `is_processing=false`，再验证执行槽复用。卸载后检查 PID 退出、进程记录和 socket 目录清理。
+脚本按 manifest 核对主 GGUF 和 mmproj 的数量、固定大小与 SHA-256，加载真实 llama-server，生成 64×64 红色 PNG，分别执行文本和图像的 SSE 与 WebSocket 正常流，并保留首增量后取消和第二次同实例流检查。WebSocket 使用 `omniruntime.v1`，校验连续 sequence、UTF-8 `byte_length`、完成帧和 1000 关闭。两种协议的取消检查都通过进程记录中的短 UNIX socket 查询私有 `/slots`，要求唯一槽回到 `is_processing=false`，再验证执行槽复用。卸载后检查 PID 退出、进程记录和 socket 目录清理。
 
-默认验收不会运行真实 Qwen 脚本。fixture 成功不代表真实 LLM 已验收。实际结果只记录在 [阶段 5 验收记录](docs/acceptance/005-gguf-llm.md) 已运行的项目中。
+默认验收不会运行真实多模态 LLM 脚本。fixture 成功不代表真实 LLM 已验收。旧 Qwen2.5 的 SSE 结果见 [阶段 5 验收记录](docs/acceptance/005-gguf-llm.md)，旧文本流的回归记录见 [阶段 7 验收记录](docs/acceptance/007-custom-stream.md)。
 
 
 ## 真实 VoxCPM2 MLX TTS 验收

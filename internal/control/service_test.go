@@ -189,7 +189,7 @@ func newServiceFixture(t *testing.T) serviceFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return serviceFixture{modelDir: modelDir, service: control.New(registry, manager, runtimeManager, artifacts, downloader, modelDir), tasks: manager}
+	return serviceFixture{modelDir: modelDir, service: control.New(registry, manager, runtimeManager, artifacts, downloader, modelDir, t.TempDir()), tasks: manager}
 }
 
 func serviceManifest() manifest.Manifest {

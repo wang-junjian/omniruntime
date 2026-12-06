@@ -1,4 +1,5 @@
 import { AppShell } from "@/components/app-shell";
+import { ChatPlayground } from "@/components/chat-playground";
 import { Playground } from "@/components/playground";
 import { SpeechPlayground } from "@/components/speech-playground";
 
@@ -7,8 +8,9 @@ export default function PlaygroundPage() {
     <AppShell
       section="playground"
       title="Playground"
-      description="上传 WAV 到 ASR 实例，或向 TTS 实例提交文本并播放合成 WAV。两个区域共享同源服务，但保留独立表单状态。"
+      description="向 LLM 实例发送文本和图片并查看流式回答，上传 WAV 到 ASR 实例，或向 TTS 实例提交文本并播放合成 WAV。"
     >
+      <ChatPlayground />
       <Playground />
       <SpeechPlayground />
     </AppShell>

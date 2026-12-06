@@ -1,0 +1,40 @@
+{
+  "id": "qwen3.5-9b-instruct-q4-k-m-gguf",
+  "name": "Qwen3.5 9B Instruct Q4_K_M GGUF",
+  "capability": "llm",
+  "runtime": "gguf",
+  "implementation": "llama.cpp",
+  "layout": "gguf-single-file",
+  "source": {
+    "modelscope": "unsloth/Qwen3.5-9B-GGUF",
+    "revision": "master"
+  },
+  "files": [
+    "Qwen3.5-9B-Q4_K_M.gguf"
+  ],
+  "file_integrity": {},
+  "capabilities": {
+    "streaming": true,
+    "languages": [
+      "zh",
+      "en",
+      "ja",
+      "ko",
+      "fr",
+      "de",
+      "es",
+      "ru"
+    ],
+    "voice_clone": false
+  },
+  "defaults": {
+    "num_threads": 8,
+    "context_size": 32768
+  },
+  "runtime_options_schema": {},
+  "resources": {
+    "disk_mb": 5417,
+    "ram_mb": 7168
+  },
+  "license": "Apache-2.0"
+}

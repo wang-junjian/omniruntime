@@ -37,7 +37,8 @@ func New(service *control.Service, tasks *task.Manager, rt *runtime.Manager, art
 	h := &Handler{service: service, tasks: tasks, runtime: rt, artifacts: artifacts, mux: http.NewServeMux()}
 	h.mux.HandleFunc("/healthz", getOnly(h.health))
 	h.mux.HandleFunc("/readyz", getOnly(h.ready))
-	h.mux.HandleFunc("/api/models", getOnly(h.listModels))
+	h.mux.HandleFunc("/api/models", h.models)
+	h.mux.HandleFunc("/api/models/import", postOnly(h.importModel))
 	h.mux.HandleFunc("/api/models/download", postOnly(h.downloadModel))
 	h.mux.HandleFunc("/api/models/{id}", h.modelDetail)
 	h.mux.HandleFunc("/api/models/{id}/load", postOnly(h.loadModel))
@@ -48,6 +49,7 @@ func New(service *control.Service, tasks *task.Manager, rt *runtime.Manager, art
 	h.mux.HandleFunc("/api/events", getOnly(h.events))
 	h.mux.HandleFunc("/v1/audio/transcriptions", postOnly(h.transcribe))
 	h.mux.HandleFunc("/v1/audio/speech", postOnly(h.speech))
+	h.mux.HandleFunc("/v1/audio/stream", h.audioStream)
 	h.mux.HandleFunc("/v1/chat/completions", postOnly(h.chat))
 	h.mux.HandleFunc("/", h.notFound)
 	return h
@@ -92,6 +94,17 @@ func (h *Handler) ready(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
 }
 
+func (h *Handler) models(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		h.listModels(w, r)
+	case http.MethodPost:
+		h.createModel(w, r)
+	default:
+		methodNotAllowed(w, "GET, POST")
+	}
+}
+
 func (h *Handler) listModels(w http.ResponseWriter, _ *http.Request) {
 	models, err := h.service.ListModels()
 	if err != nil {
@@ -104,15 +117,66 @@ func (h *Handler) listModels(w http.ResponseWriter, _ *http.Request) {
 	}{Models: models})
 }
 
+func (h *Handler) createModel(w http.ResponseWriter, r *http.Request) {
+	var item manifest.Manifest
+	if err := decodeJSON(w, r, &item); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error(), "")
+		return
+	}
+	created, err := h.service.CreateModel(item)
+	if err != nil {
+		writeOperationError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, created)
+}
+
+func (h *Handler) importModel(w http.ResponseWriter, r *http.Request) {
+	var request struct {
+		URL string `json:"url"`
+	}
+	if err := decodeJSON(w, r, &request); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error(), "")
+		return
+	}
+	if request.URL == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "模型地址不能为空", "")
+		return
+	}
+	created, err := h.service.ImportModel(r.Context(), request.URL)
+	if err != nil {
+		writeOperationError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, created)
+}
+
 func (h *Handler) modelDetail(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		h.getModel(w, r)
+	case http.MethodPut:
+		h.updateModel(w, r)
 	case http.MethodDelete:
 		h.deleteModel(w, r)
 	default:
-		methodNotAllowed(w, "GET, DELETE")
+		methodNotAllowed(w, "GET, PUT, DELETE")
 	}
+}
+
+func (h *Handler) updateModel(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var item manifest.Manifest
+	if err := decodeJSON(w, r, &item); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error(), id)
+		return
+	}
+	updated, err := h.service.UpdateModel(id, item)
+	if err != nil {
+		writeOperationError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, updated)
 }
 
 func (h *Handler) getModel(w http.ResponseWriter, r *http.Request) {
@@ -698,9 +762,11 @@ func writeOperationError(w http.ResponseWriter, err error) {
 	switch operationErr.Code {
 	case "invalid_request", "unsupported_option", "unauthorized_path":
 		status = http.StatusBadRequest
-	case "model_not_found", "task_not_found":
+	case "model_not_found", "task_not_found", "repository_not_found":
 		status = http.StatusNotFound
-	case "task_conflict", "instance_conflict", "model_loaded", "model_not_loaded", "model_not_downloaded", "cancelled":
+	case "upstream_error":
+		status = http.StatusBadGateway
+	case "task_conflict", "instance_conflict", "model_loaded", "model_already_exists", "model_not_loaded", "model_not_downloaded", "cancelled":
 		status = http.StatusConflict
 	case "queue_full":
 		status = http.StatusTooManyRequests

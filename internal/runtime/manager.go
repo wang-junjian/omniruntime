@@ -436,12 +436,16 @@ func (l *executionLease) release(cleanup func()) {
 }
 
 func (m *Manager) acquireExecution(ctx context.Context, modelID string, capability manifest.Capability, language, voice string) (*executionLease, int64, error) {
+	return m.acquireExecutionWithTimeout(ctx, modelID, capability, language, voice, m.config.QueueTimeout)
+}
+
+func (m *Manager) acquireExecutionWithTimeout(ctx context.Context, modelID string, capability manifest.Capability, language, voice string, queueTimeout time.Duration) (*executionLease, int64, error) {
 	queueStarted := time.Now()
 	instance, err := m.reserve(modelID, capability, language, voice)
 	if err != nil {
 		return nil, 0, err
 	}
-	queueTimer := time.NewTimer(m.config.QueueTimeout)
+	queueTimer := time.NewTimer(queueTimeout)
 	defer queueTimer.Stop()
 	select {
 	case instance.ExecSem <- struct{}{}:

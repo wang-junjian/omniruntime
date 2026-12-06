@@ -12,21 +12,31 @@ import (
 	"github.com/wang-junjian/omniruntime/internal/task"
 )
 
-// ChatMessage is one validated text message in a chat request.
+// ChatContentPart is one validated text or inline-image part.
+type ChatContentPart struct {
+	Type     string
+	Text     string
+	ImageURL string
+}
+
+// ChatMessage is one validated text or multimodal message in a chat request.
 type ChatMessage struct {
 	Role    string
 	Content string
+	Parts   []ChatContentPart
 }
 
 // ChatRequest is the runtime-owned form of one validated streaming chat request.
 type ChatRequest struct {
-	ModelID     string
-	RequestID   string
-	Messages    []ChatMessage
-	Temperature *float64
-	TopP        *float64
-	MaxTokens   *int32
-	Stop        []string
+	ModelID          string
+	RequestID        string
+	Messages         []ChatMessage
+	Temperature      *float64
+	TopP             *float64
+	MaxTokens        *int32
+	Stop             []string
+	QueueTimeout     time.Duration
+	InferenceTimeout time.Duration
 }
 
 // ChatDelta is one validated upstream content or terminal delta.
@@ -115,7 +125,15 @@ func (m *Manager) Chat(ctx context.Context, request ChatRequest) (*ChatStream, C
 	if !artifact.ValidRequestID(request.RequestID) || len(request.Messages) == 0 {
 		return nil, ChatMetadata{}, &task.Error{Code: "invalid_request", Message: "chat 请求参数无效", ModelID: request.ModelID}
 	}
-	lease, queueMS, err := m.acquireExecution(ctx, request.ModelID, manifest.CapabilityLLM, "", "")
+	queueTimeout := m.config.QueueTimeout
+	if request.QueueTimeout > 0 && request.QueueTimeout < queueTimeout {
+		queueTimeout = request.QueueTimeout
+	}
+	inferenceTimeout := m.config.InferTimeout
+	if request.InferenceTimeout > 0 && request.InferenceTimeout < inferenceTimeout {
+		inferenceTimeout = request.InferenceTimeout
+	}
+	lease, queueMS, err := m.acquireExecutionWithTimeout(ctx, request.ModelID, manifest.CapabilityLLM, "", "", queueTimeout)
 	if err != nil {
 		return nil, ChatMetadata{}, err
 	}
@@ -126,9 +144,20 @@ func (m *Manager) Chat(ctx context.Context, request ChatRequest) (*ChatStream, C
 	}
 	messages := make([]llama.Message, len(request.Messages))
 	for i, message := range request.Messages {
-		messages[i] = llama.Message{Role: message.Role, Content: message.Content}
+		var content any = message.Content
+		if len(message.Parts) > 0 {
+			parts := make([]llama.ContentPart, len(message.Parts))
+			for j, part := range message.Parts {
+				parts[j] = llama.ContentPart{Type: part.Type, Text: part.Text}
+				if part.ImageURL != "" {
+					parts[j].ImageURL = &llama.ImageURL{URL: part.ImageURL}
+				}
+			}
+			content = parts
+		}
+		messages[i] = llama.Message{Role: message.Role, Content: content}
 	}
-	streamCtx, cancel := context.WithTimeout(ctx, m.config.InferTimeout)
+	streamCtx, cancel := context.WithTimeout(ctx, inferenceTimeout)
 	body, err := instance.backend.llama.Chat(streamCtx, llama.ChatRequest{
 		Model: instance.ID, Messages: messages, Stream: true,
 		Temperature: request.Temperature, TopP: request.TopP, MaxTokens: request.MaxTokens,

@@ -68,6 +68,48 @@ func TestLlamaLoadChatTwiceAndUnload(t *testing.T) {
 	}
 }
 
+func TestLlamaMultimodalLoadAndChat(t *testing.T) {
+	fixture := newLlamaRuntimeFixture(t, Config{})
+	projector := []byte("tiny local fixture mmproj")
+	digest := sha256.Sum256(projector)
+	projectorPath := filepath.Join(fixture.modelDir, fixture.manifest.ID, "mmproj.gguf")
+	if err := os.WriteFile(projectorPath, projector, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fixture.manifest.Layout = manifest.LayoutGGUFMultimodal
+	fixture.manifest.Files = append(fixture.manifest.Files, "mmproj.gguf")
+	fixture.manifest.FileIntegrity["mmproj.gguf"] = manifest.FileIntegrity{SizeBytes: int64(len(projector)), SHA256: hex.EncodeToString(digest[:])}
+	fixture.manifest.Capabilities.InputModalities = []string{manifest.InputText, manifest.InputImage}
+	loadLlamaFixture(t, fixture)
+	instance := currentInstance(t, fixture.manager, fixture.manifest.ID)
+	canonicalProjectorPath, err := filepath.EvalSymlinks(projectorPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundProjector := false
+	foundReasoningOff := false
+	for i, arg := range instance.Process.Args {
+		if arg == "--mmproj" && i+1 < len(instance.Process.Args) && instance.Process.Args[i+1] == canonicalProjectorPath {
+			foundProjector = true
+		}
+		if arg == "--reasoning" && i+1 < len(instance.Process.Args) && instance.Process.Args[i+1] == "off" {
+			foundReasoningOff = true
+		}
+	}
+	if !foundProjector || !foundReasoningOff {
+		t.Fatalf("llama args do not contain verified mmproj and disabled reasoning: %+v", instance.Process.Args)
+	}
+	request := newLlamaChatRequest(t, fixture.manifest.ID)
+	request.Messages[0].Parts = []ChatContentPart{{Type: "image_url", ImageURL: "data:image/png;base64,aGVsbG8="}, {Type: "text", Text: "describe"}}
+	stream, _, err := fixture.manager.Chat(context.Background(), request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if deltas := collectLlamaChat(t, stream); len(deltas) != 5 {
+		t.Fatalf("multimodal deltas = %+v", deltas)
+	}
+}
+
 func TestLlamaCloseWaitsForNativeHandlerBeforeReleasingSlot(t *testing.T) {
 	t.Setenv("OMNIRUNTIME_FIXTURE_LLAMA_CHUNK_DELAY_MS", "150")
 	t.Setenv("OMNIRUNTIME_FIXTURE_LLAMA_IGNORE_DISCONNECT", "1")

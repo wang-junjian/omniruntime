@@ -2,11 +2,11 @@
 
 ## 当前范围
 
-当前交付包含阶段 0 契约、阶段 1 基础骨架、阶段 2 模型管理、阶段 3 真实 ASR 闭环、阶段 4 Kokoro TTS、阶段 5 GGUF LLM 和阶段 6 VoxCPM2 MLX TTS。实现真实 HTTP 下载、断点续传、有限重试、取消、持久化任务、SSE、加载、卸载、删除、重启恢复、独立 worker ASR/TTS 推理、主服务直接监督的 llama-server 流式聊天、管理页面和独立 TTS Playground。
+当前交付包含阶段 0 契约、阶段 1 基础骨架、阶段 2 模型管理、阶段 3 真实 ASR 闭环、阶段 4 Kokoro TTS、阶段 5 GGUF LLM、阶段 6 VoxCPM2 MLX TTS 和阶段 7 自定义流式管道。实现真实 HTTP 下载、断点续传、有限重试、取消、持久化任务、SSE、加载、卸载、删除、重启恢复、独立 worker ASR/TTS 推理、主服务直接监督的 llama-server 流式聊天、管理页面、独立 TTS Playground 和 GGUF LLM WebSocket 文本流。
 
-LLM 只实现 `POST /v1/chat/completions` 的真实 `stream:true` SSE。不要实现非流式聊天、Chat Playground、模型搜索、WebSocket 流、VAD、diarization、音频转码、音色克隆、流式 TTS、工具调用或多实例池。ONNX 与 MLX 加载与卸载通过真实 worker 协议完成；GGUF 由主服务直接管理 llama-server。未配置对应真实后端时返回 `worker_unavailable`，不假成功。
+LLM 实现 `POST /v1/chat/completions` 的真实 `stream:true` SSE 和 `GET /v1/audio/stream` 的 `omniruntime.v1` WebSocket 文本流。不要实现非流式聊天、Chat Playground、模型搜索、流式 ASR、流式 TTS、VAD、diarization、音频转码、音色克隆、工具调用、OpenAI Realtime、多实例池或 worker v1 `/v1/stream`。ONNX 与 MLX 加载与卸载通过真实 worker 协议完成；GGUF 由主服务直接管理 llama-server。未配置对应真实后端时返回 `worker_unavailable`，不假成功。
 
-`docs/design.md` 定义产品方向。`tasks/006-mlx.md` 定义当前验收范围。不要修改 `docs/design.md` 来扩大当前范围。
+`docs/design.md` 定义产品方向。`tasks/007-custom-stream.md` 定义当前验收范围。不要修改 `docs/design.md` 来扩大当前范围。
 
 ## 数据与架构
 
@@ -21,7 +21,8 @@ LLM 只实现 `POST /v1/chat/completions` 的真实 `stream:true` SSE。不要�
 - `internal/artifact` 拥有输入音频流式写入、SHA-256、原子发布、UUID 请求目录清理，以及 `runtime-dir/output/<instance>/<request>/output.wav` 的 worker 输出发布和租约。
 - `internal/wav` 提供真实 worker 与 fixture 共用的严格 RIFF PCM16 解码、流式检查和 writer。
 - `internal/worker` 定义严格 v1 HTTP DTO、client 和进程服务器。主服务不 import C。
-- `internal/httpapi` 只负责 HTTP、SSE 和统一错误映射。
+- `internal/websocket` 只负责 RFC 6455 握手、帧、分片、控制帧、掩码和 deadline，不拥有推理状态。
+- `internal/httpapi` 只负责 HTTP、SSE、公开 WebSocket DTO、Credit 会话和统一错误映射。公开流只复用 `runtime.ChatStream`，不拥有 llama 执行槽。
 - `cmd/omniruntime` 只负责 flag、进程启动和优雅停止。
 - `cmd/omniruntime-worker` 是独立真实 Go+cgo worker，仅在 `sherpa_onnx && cgo` 标签下调用官方 C API。
 - `cmd/omniruntime-fixture-worker` 是独立 ONNX fixture worker，只接受 `implementation=fixture-only`。
@@ -50,8 +51,11 @@ LLM 只实现 `POST /v1/chat/completions` 的真实 `stream:true` SSE。不要�
 - TTS 输出由 worker 原子发布，主服务在 HTTP 200 前验证 UUID 归属、普通文件、25 MiB 大小上限、SHA-256 和流式 PCM16 WAV，并核对实际采样率与 load 一致。成功结果用租约转交 HTTP，Close 幂等清理；超时或取消在后台等待 RPC 收敛后删除迟到输出。unload 不删除仍在发送的已交付输出。
 - 转写 multipart 拒绝重复、未知和未实现字段。language 必须与 load 配置一致，per-request runtime_options 只接受缺省、null 或空对象。
 - speech JSON 拒绝重复、未知和尾随键值。input 非空白、无 NUL 且最多 4096 code point；voice 只接受 manifest voices；response_format 只支持 wav；speed 缺省 1，范围 0.25 到 4，显式 null 无效。
-- chat JSON 最大 1 MiB，只支持显式 `stream:true`。严格拒绝重复、未知、尾随 JSON、无效 UTF-8、NUL 和显式 null，runtime_options 只接受缺省、null 或空对象。公开首 chunk 为 assistant role 和空 content。真实 b13007 初始 role chunk 的 content:null 只允许出现在该初始 chunk。不得公开转发上游 ID、model、system_fingerprint、timings、usage 或扩展字段。
+- chat JSON 最大 16 MiB，只支持显式 `stream:true`。content 支持字符串或最多 16 个 OpenAI 风格 text/image_url part；图片只接受 user 消息中的 PNG/JPEG base64 data URL，解码后单张最大 12 MiB，远程 URL 和非多模态模型均被拒绝。严格拒绝重复、未知、尾随 JSON、无效 UTF-8、NUL 和显式 null，runtime_options 只接受缺省、null 或空对象。公开首 chunk 为 assistant role 和空 content。真实 b13024 初始 role chunk 的 content:null 只允许出现在该初始 chunk。不得公开转发上游 ID、model、system_fingerprint、timings、usage 或扩展字段。
 - 上游 SSE 单行和事件最大 1 MiB，支持任意 Read 分片、CRLF、注释和多 data 行。只允许一个 index 0 choice，finish_reason 只支持 stop 或 length。成功顺序为 finish chunk、唯一 `[DONE]` 和 EOF。HTTP 200 后错误只发送一个 error data 帧，不写 `[DONE]`，每次写出后 Flush 并设置 10 秒写 deadline。
+- 公开 WebSocket 固定 `omniruntime.v1` 和 JSON protocol_version 1.0，一个连接只处理一个 GGUF LLM 请求。start 使用 manifest model，不接受客户端实例 ID；文本和图像消息复用 chat 校验。输出顺序为 accepted、text_delta、completed 或 error，sequence 从 1 连续递增。当前禁止音频二进制帧和 ASR/TTS 应用层伪流式。
+- WebSocket 文本帧最大 16 MiB，初始和未偿 Credit 最大 16 MiB。Credit 按 UTF-8 字节扣除，额度不足时停止拉取 ChatStream，10 秒未恢复返回 backpressure_timeout。start、Credit 和写操作均有 10 秒期限。客户端 deadlines 不超过 600000 ms，并与服务配置取较短值。
+- WebSocket 取消、断连、背压超时和写失败只调用 ChatStream.Close，不直接释放 lease。完成或错误终态后以 1000 关闭；协议关闭码为 4000 至 4003。Go 只使用标准库实现 RFC 6455，不新增 WebSocket 依赖。
 - fixture 页面必须明示实现为 fixture-only，不存储音频或文本。
 - 默认测试使用临时目录和小文件本地上游，不访问公网。
 
@@ -79,7 +83,7 @@ scripts/stop-local.sh
 scripts/verify.sh
 ```
 
-脚本可从任意当前目录调用。它检查 Go 和 Web 构建，启动本地上游、真实 Go、独立 ASR/TTS fixture worker、独立 fixture llama-server 与 standalone 服务，验收下载、续传、取消、加载、两次同实例 ASR/TTS/LLM 推理、真实 WAV、chat stream:true SSE、参数错误、取消后槽复用、输出清理、卸载、删除、重启恢复、REST 和 SSE。失败时保留日志和 partial 文件。
+脚本可从任意当前目录调用。它检查 Go 和 Web 构建，启动本地上游、真实 Go、独立 ASR/TTS fixture worker、独立 fixture llama-server 与 standalone 服务，验收下载、续传、取消、加载、两次同实例 ASR/TTS/LLM 推理、真实 WAV、chat stream:true SSE、WebSocket Credit 背压、参数错误、取消后槽复用、输出清理、卸载、删除、重启恢复、REST、SSE 和 WebSocket。失败时保留日志和 partial 文件。
 
 手动运行 Go 检查。
 
@@ -116,7 +120,7 @@ OMNIRUNTIME_API_URL=http://127.0.0.1:8080 pnpm build
 
 standalone rewrites 在构建时固化 Go 地址。Go 地址变化后需要重新构建。
 
-真实 SenseVoice ASR、Kokoro TTS、Qwen GGUF LLM 和 VoxCPM2 MLX TTS 是独立验收。默认验收不会运行它们。sherpa-onnx 使用官方 v2.0.3 完整 shared 包，no-tts 包虽导出符号但 native TTS 为不可用 stub。llama.cpp 固定 b13007、commit `8f50b1db9a53059029f35bb6ae0084c01cee7b0b` 和 macOS arm64 归档 SHA-256。VoxCPM2 使用 `.venv-mlx` 和本地五文件 manifest，Python 进程 offline，真实验收不重复下载权重。
+真实 SenseVoice ASR、Kokoro TTS、Qwen3.5/MiniCPM-V 多模态 GGUF LLM 和 VoxCPM2 MLX TTS 是独立验收。默认验收不会运行它们。sherpa-onnx 使用官方 v2.0.3 完整 shared 包，no-tts 包虽导出符号但 native TTS 为不可用 stub。llama.cpp 固定 b13024、commit `2ed8d0971bdc7b488dd58d21fd6ce1a0dc2b5737` 和 macOS arm64 归档 SHA-256。VoxCPM2 使用 `.venv-mlx` 和本地五文件 manifest，Python 进程 offline，真实验收不重复下载权重。
 
 ```sh
 scripts/verify-real-download.sh

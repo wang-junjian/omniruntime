@@ -111,6 +111,32 @@ func TestRegistryManifestCannotBeMutatedThroughView(t *testing.T) {
 	}
 }
 
+func TestRegistryAddsAndReplacesLiveManifests(t *testing.T) {
+	registry := model.NewRegistry([]manifest.Manifest{fixtureManifest("b-model")}, t.TempDir())
+	if !registry.Add(fixtureManifest("a-model")) {
+		t.Fatal("Add() rejected a new model")
+	}
+	if registry.Add(fixtureManifest("a-model")) {
+		t.Fatal("Add() accepted a duplicate model")
+	}
+	updated := fixtureManifest("a-model")
+	updated.Name = "Updated"
+	if !registry.Replace("a-model", updated) {
+		t.Fatal("Replace() rejected an existing model")
+	}
+	if registry.Replace("a-model", fixtureManifest("other-id")) {
+		t.Fatal("Replace() accepted a changed model ID")
+	}
+	view, found, err := registry.Get("a-model")
+	if err != nil || !found || view.Manifest.Name != "Updated" {
+		t.Fatalf("Get() = %+v, found = %v, error = %v", view, found, err)
+	}
+	views, err := registry.List()
+	if err != nil || len(views) != 2 || views[0].Manifest.ID != "a-model" || views[1].Manifest.ID != "b-model" {
+		t.Fatalf("List() = %+v, error = %v", views, err)
+	}
+}
+
 func assertView(t *testing.T, registry *model.Registry, status model.Status, files []model.FileView) {
 	t.Helper()
 	view, found, err := registry.Get("model-a")

@@ -35,7 +35,7 @@ type instanceBackend struct {
 }
 
 func isDirectLlama(model manifest.Manifest) bool {
-	return model.Capability == manifest.CapabilityLLM && model.Runtime == manifest.RuntimeGGUF && model.Layout == "gguf-single-file"
+	return model.Capability == manifest.CapabilityLLM && model.Runtime == manifest.RuntimeGGUF && (model.Layout == manifest.LayoutGGUFSingleFile || model.Layout == manifest.LayoutGGUFMultimodal)
 }
 
 func (m *Manager) loadLlama(ctx context.Context, model manifest.Manifest, instanceID string) (View, error) {
@@ -61,6 +61,13 @@ func (m *Manager) loadLlama(ctx context.Context, model manifest.Manifest, instan
 	modelFile, err := worker.ResolveModelFile(m.config.ModelDir, model.ID, model.Files[0], model.FileIntegrity[model.Files[0]])
 	if err != nil {
 		return View{}, mapWorkerError(err, model.ID)
+	}
+	mmprojFile := ""
+	if model.Layout == manifest.LayoutGGUFMultimodal {
+		mmprojFile, err = worker.ResolveModelFile(m.config.ModelDir, model.ID, model.Files[1], model.FileIntegrity[model.Files[1]])
+		if err != nil {
+			return View{}, mapWorkerError(err, model.ID)
+		}
 	}
 	resources, contextSize, err := llamaSettingsFor(model)
 	if err != nil {
@@ -93,7 +100,7 @@ func (m *Manager) loadLlama(ctx context.Context, model manifest.Manifest, instan
 	m.publish(model.ID)
 
 	started := time.Now()
-	if err := m.startLlamaProcess(instance, executable, modelFile, contextSize, fixture, version); err != nil {
+	if err := m.startLlamaProcess(instance, executable, modelFile, mmprojFile, contextSize, fixture, version); err != nil {
 		return View{}, m.failLoad(instance, err)
 	}
 	loadCtx, cancelLoad := context.WithTimeout(ctx, m.config.LoadTimeout)
@@ -165,7 +172,7 @@ func llamaSettingsFor(model manifest.Manifest) (worker.Resources, int, error) {
 	return resources, contextSize, nil
 }
 
-func (m *Manager) startLlamaProcess(instance *Instance, executable, modelFile string, contextSize int, fixture bool, version string) error {
+func (m *Manager) startLlamaProcess(instance *Instance, executable, modelFile, mmprojFile string, contextSize int, fixture bool, version string) error {
 	if err := os.Mkdir(instance.backend.socketDir, 0o700); err != nil {
 		return fmt.Errorf("create private llama socket directory: %w", err)
 	}
@@ -195,6 +202,9 @@ func (m *Manager) startLlamaProcess(instance *Instance, executable, modelFile st
 		"--no-cont-batching",
 		"--n-gpu-layers", "0",
 		"--no-ui",
+	}
+	if mmprojFile != "" {
+		args = append(args, "--mmproj", mmprojFile, "--reasoning", "off")
 	}
 	if fixture {
 		args = append(args, "--fixture-only")

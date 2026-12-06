@@ -39,7 +39,7 @@ func TestLlamaProcessRecordWriteFailureKillsAndWaits(t *testing.T) {
 			processRecordPath: filepath.Join(processRoot, instanceID+".json"),
 		},
 	}
-	err = fixture.manager.startLlamaProcess(instance, executable, filepath.Join(fixture.modelDir, fixture.manifest.ID, "model.gguf"), 128, true, "fixture-only")
+	err = fixture.manager.startLlamaProcess(instance, executable, filepath.Join(fixture.modelDir, fixture.manifest.ID, "model.gguf"), "", 128, true, "fixture-only")
 	if err == nil || !strings.Contains(err.Error(), "write llama process record") {
 		t.Fatalf("start error = %v", err)
 	}

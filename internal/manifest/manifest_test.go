@@ -318,6 +318,41 @@ func TestLoadDirValidatesGGUFSingleFileLayout(t *testing.T) {
 	}
 }
 
+func TestLoadDirValidatesGGUFMultimodalLayout(t *testing.T) {
+	base := validManifest("multimodal-model")
+	base = strings.Replace(base, `"capability": "asr"`, `"capability": "llm"`, 1)
+	base = strings.Replace(base, `"runtime": "onnx"`, `"runtime": "gguf"`, 1)
+	base = strings.Replace(base, `"layout": "sherpa-onnx-package"`, `"layout": "gguf-multimodal"`, 1)
+	base = strings.Replace(base, `"files": ["model.onnx", "tokens.txt"]`, `"files": ["model.gguf", "mmproj.gguf"]`, 1)
+	base = strings.Replace(base, `"model.onnx": {"size_bytes": 3`, `"model.gguf": {"size_bytes": 3`, 1)
+	base = strings.Replace(base, `"tokens.txt": {"size_bytes": 2`, `"mmproj.gguf": {"size_bytes": 2`, 1)
+	base = strings.Replace(base, `"voice_clone": false`, `"voice_clone": false, "input_modalities": ["text", "image"]`, 1)
+	dir := t.TempDir()
+	writeManifest(t, dir, "model.json", base)
+	got, err := manifest.LoadDir(dir)
+	if err != nil {
+		t.Fatalf("LoadDir() rejected multimodal GGUF: %v", err)
+	}
+	clone := got[0].Clone()
+	clone.Capabilities.InputModalities[0] = "changed"
+	if got[0].Capabilities.InputModalities[0] != manifest.InputText {
+		t.Fatal("Clone did not isolate input modalities")
+	}
+	for name, content := range map[string]string{
+		"one file":         strings.Replace(base, `"model.gguf", "mmproj.gguf"`, `"model.gguf"`, 1),
+		"missing modality": strings.Replace(base, `["text", "image"]`, `["text"]`, 1),
+		"wrong runtime":    strings.Replace(base, `"runtime": "gguf"`, `"runtime": "onnx"`, 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeManifest(t, dir, "model.json", content)
+			if _, err := manifest.LoadDir(dir); err == nil {
+				t.Fatal("LoadDir() succeeded, want gguf-multimodal layout error")
+			}
+		})
+	}
+}
+
 func writeManifest(t *testing.T, dir, name, content string) string {
 	t.Helper()
 	filename := filepath.Join(dir, name)

@@ -6,7 +6,7 @@ export default function Home() {
     <AppShell
       section="models"
       title="我的模型"
-      description="下载 manifest 固定 revision 的模型文件，按实际大小和 SHA-256 校验，并管理真实下载与删除任务。"
+      description="粘贴仓库地址即可自动识别模型，查看独立模型卡片和调用 API，并管理下载、校验、加载与运行状态。"
     >
       <ModelList />
     </AppShell>

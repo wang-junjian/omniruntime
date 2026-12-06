@@ -1,0 +1,42 @@
+{
+  "id": "minicpm-v-4.7-1b-q4_k_m-gguf",
+  "name": "MiniCPM-V 4.7 1B Q4_K_M GGUF（图像 + 文本）",
+  "capability": "llm",
+  "runtime": "gguf",
+  "implementation": "llama.cpp",
+  "layout": "gguf-multimodal",
+  "source": {
+    "huggingface": "openbmb/MiniCPM-V-4.7-1B-gguf",
+    "revision": "e81247fa2eac0d99e43aeac55da199221959af15"
+  },
+  "files": [
+    "MiniCPM-V-4_7-1B-Q4_K_M.gguf",
+    "mmproj-model-f16.gguf"
+  ],
+  "file_integrity": {
+    "MiniCPM-V-4_7-1B-Q4_K_M.gguf": {
+      "size_bytes": 672003680,
+      "sha256": "f18f594747e5317ab490cff9c06339c9cfb89acbe2f02ebc48a4e167bc23576d"
+    },
+    "mmproj-model-f16.gguf": {
+      "size_bytes": 1110117984,
+      "sha256": "fb9cc047a3cdad5317fd8433a4aeda2d22f00f02ca4bd93b34ad84165b25a900"
+    }
+  },
+  "capabilities": {
+    "streaming": true,
+    "languages": ["zh", "en"],
+    "voice_clone": false,
+    "input_modalities": ["text", "image"]
+  },
+  "defaults": {
+    "num_threads": 4,
+    "context_size": 8192,
+    "provider": "cpu"
+  },
+  "runtime_options_schema": {},
+  "resources": {
+    "disk_mb": 1700
+  },
+  "license": "Apache-2.0"
+}
