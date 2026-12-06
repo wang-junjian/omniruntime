@@ -1,0 +1,5 @@
+mlx==0.32.4
+mlx-audio==0.6.4
+mlx-metal==0.32.4; platform_system == "Darwin" and platform_machine == "arm64"
+numpy==2.5.4
+tokenizers==0.23.3

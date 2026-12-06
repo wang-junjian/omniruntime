@@ -104,7 +104,7 @@ export function SpeechPlayground() {
         <div className="border-y border-line bg-panel px-5 py-10">
           <h3 className="text-sm font-semibold text-ink">没有已加载的 TTS 模型</h3>
           <p className="mt-2 text-sm leading-6 text-muted">
-            请先到 <Link href="/" className="text-steel underline">我的模型</Link> 下载并加载 Kokoro 或 TTS fixture。
+            请先到 <Link href="/" className="text-steel underline">我的模型</Link> 下载并加载一个 TTS 模型。
           </p>
         </div>
       ) : null}

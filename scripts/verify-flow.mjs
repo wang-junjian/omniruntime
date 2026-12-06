@@ -19,9 +19,9 @@ function parseArgs(args) {
 
 const options = parseArgs(process.argv.slice(2));
 for (const name of [
-  "go-bin", "fixture-worker-bin", "fixture-llama-bin", "manifest-dir", "model-dir", "task-dir",
-  "artifact-dir", "runtime-dir", "go-log", "web-log", "go-port", "web-port",
-  "upstream-url", "web-server",
+  "go-bin", "fixture-worker-bin", "fixture-llama-bin", "mlx-python", "mlx-worker-script",
+  "manifest-dir", "model-dir", "task-dir", "artifact-dir", "runtime-dir", "go-log", "web-log",
+  "go-port", "web-port", "upstream-url", "web-server",
 ]) {
   if (!options[name]) {
     throw new Error(`缺少 --${name}`);
@@ -48,6 +48,8 @@ async function startGo() {
       "-runtime-dir", options["runtime-dir"],
       "-fixture-worker-binary", options["fixture-worker-bin"],
       "-fixture-llama-binary", options["fixture-llama-bin"],
+      "-mlx-python", options["mlx-python"],
+      "-mlx-worker-script", options["mlx-worker-script"],
       "-queue-capacity", "0",
       "-huggingface-base-url", upstreamURL,
       "-modelscope-base-url", upstreamURL,
@@ -181,6 +183,22 @@ async function createTTSUnload(baseURL = goURL) {
 
 async function getTTSModel(baseURL = goURL) {
   return (await jsonRequest(baseURL, "/api/models/tiny-tts-fixture-onnx")).payload;
+}
+
+async function createMLXDownload(baseURL = goURL) {
+  return (await jsonRequest(baseURL, "/api/models/download", { method: "POST", body: { model_id: "tiny-tts-fixture-mlx" }, expected: 202 })).payload;
+}
+
+async function createMLXLoad(baseURL = goURL) {
+  return (await jsonRequest(baseURL, "/api/models/tiny-tts-fixture-mlx/load", { method: "POST", body: {}, expected: 202 })).payload;
+}
+
+async function createMLXUnload(baseURL = goURL) {
+  return (await jsonRequest(baseURL, "/api/models/tiny-tts-fixture-mlx/unload", { method: "POST", body: {}, expected: 202 })).payload;
+}
+
+async function getMLXModel(baseURL = goURL) {
+  return (await jsonRequest(baseURL, "/api/models/tiny-tts-fixture-mlx")).payload;
 }
 
 async function createLLMDownload(baseURL = goURL) {
@@ -464,11 +482,11 @@ async function transcribe(baseURL, wavBuffer, { expected = 200, responseFormat =
   return { response, payload };
 }
 
-async function speech(baseURL, { raw, body, expected = 200 } = {}) {
+async function speech(baseURL, { raw, body, expected = 200, model = "tiny-tts-fixture-onnx", sampleRate = 24000 } = {}) {
   const response = await fetch(`${baseURL}/v1/audio/speech`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: raw ?? JSON.stringify(body ?? { model: "tiny-tts-fixture-onnx", input: "你好，OmniRuntime。", voice: "default", speed: 1 }),
+    body: raw ?? JSON.stringify(body ?? { model, input: "你好，OmniRuntime。", voice: "default", speed: 1 }),
     signal: AbortSignal.timeout(10000),
   });
   if (expected !== 200) {
@@ -485,7 +503,7 @@ async function speech(baseURL, { raw, body, expected = 200 } = {}) {
   assert.equal(audio.readUInt32LE(4) + 8, audio.length);
   assert.equal(audio.readUInt16LE(20), 1);
   assert.equal(audio.readUInt16LE(22), 1);
-  assert.equal(audio.readUInt32LE(24), 24000);
+  assert.equal(audio.readUInt32LE(24), sampleRate);
   assert.equal(audio.readUInt16LE(34), 16);
   assert.ok(audio.readUInt32LE(40) > 0);
   assert.equal(Number(response.headers.get("content-length")), audio.length);
@@ -503,7 +521,7 @@ async function main() {
   await waitForServer(`${upstreamURL}/_fixture/state`);
   await startGo();
   const initialModels = (await jsonRequest(goURL, "/api/models")).payload.models;
-  assert.deepEqual(initialModels.map((model) => model.manifest.id).sort(), ["kokoro-int8-multi-lang-v1_0-onnx", "qwen2.5-0.5b-instruct-q4_k_m-gguf", "sensevoice-small-onnx", "tiny-fixture-onnx", "tiny-llm-fixture-gguf", "tiny-tts-fixture-onnx"]);
+  assert.deepEqual(initialModels.map((model) => model.manifest.id).sort(), ["kokoro-int8-multi-lang-v1_0-onnx", "qwen2.5-0.5b-instruct-q4_k_m-gguf", "sensevoice-small-onnx", "tiny-fixture-onnx", "tiny-llm-fixture-gguf", "tiny-tts-fixture-mlx", "tiny-tts-fixture-onnx", "voxcpm2-8bit-mlx"]);
   const senseVoice = initialModels.find((model) => model.manifest.id === "sensevoice-small-onnx");
   assert.equal(senseVoice.status, "not_downloaded");
   assert.equal(senseVoice.manifest.source.revision, "2365baeacb507f821a0c8120fcee3d484dba7a07");
@@ -667,6 +685,29 @@ async function main() {
   assert.equal((await readdir(path.join(options["runtime-dir"], "output"))).length, 0);
   console.log("通过: TTS 卸载和输出清理。");
 
+  task = await createMLXDownload();
+  await waitTask(task.id);
+  const mlxDownloaded = await getMLXModel();
+  assert.equal(mlxDownloaded.status, "downloaded");
+  assert.ok(mlxDownloaded.files.every((file) => file.present && file.verified));
+  task = await createMLXLoad();
+  await waitTask(task.id);
+  const mlxLoaded = await getMLXModel();
+  assertRuntime(mlxLoaded, "ready");
+  assert.equal(mlxLoaded.runtime.worker_version, "fixture-mlx-1.0");
+  const mlxInstance = mlxLoaded.runtime.model_instance_id;
+  const firstMLXSpeech = await speech(goURL, { model: "tiny-tts-fixture-mlx", sampleRate: 48000 });
+  assert.equal(firstMLXSpeech.response.headers.get("x-omniruntime-instance-id"), mlxInstance);
+  assert.equal(firstMLXSpeech.response.headers.get("x-omniruntime-implementation"), "fixture-only");
+  const secondMLXSpeech = await speech(goURL, { model: "tiny-tts-fixture-mlx", sampleRate: 48000 });
+  assert.equal(secondMLXSpeech.response.headers.get("x-omniruntime-instance-id"), mlxInstance);
+  assert.deepEqual(firstMLXSpeech.audio, secondMLXSpeech.audio);
+  task = await createMLXUnload();
+  await waitTask(task.id);
+  assertRuntime(await getMLXModel(), "stopped");
+  assert.equal((await readdir(path.join(options["runtime-dir"], "output"))).length, 0);
+  console.log("通过: MLX Python fixture 下载、加载、两次同实例 48 kHz WAV、卸载和清理。");
+
   task = await createLLMDownload();
   await waitTask(task.id);
   const llmDownloaded = await getLLMModel();
@@ -786,6 +827,20 @@ async function main() {
   assert.equal((await getTTSModel(webURL)).status, "not_downloaded");
   console.log("通过: standalone 独立 TTS Playground、同源 JSON/WAV、卸载和删除。");
 
+  task = await createMLXLoad(webURL);
+  await waitTask(task.id, "succeeded", webURL);
+  const webMLXLoaded = await getMLXModel(webURL);
+  assertRuntime(webMLXLoaded, "ready");
+  const webMLXSpeech = await speech(webURL, { model: "tiny-tts-fixture-mlx", sampleRate: 48000 });
+  assert.equal(webMLXSpeech.response.headers.get("x-omniruntime-instance-id"), webMLXLoaded.runtime.model_instance_id);
+  assert.equal(webMLXSpeech.response.headers.get("x-omniruntime-implementation"), "fixture-only");
+  task = await createMLXUnload(webURL);
+  await waitTask(task.id, "succeeded", webURL);
+  task = await jsonRequest(webURL, "/api/models/tiny-tts-fixture-mlx", { method: "DELETE", expected: 202 }).then((result) => result.payload);
+  await waitTask(task.id, "succeeded", webURL);
+  assert.equal((await getMLXModel(webURL)).status, "not_downloaded");
+  console.log("通过: standalone 同源 MLX Python 加载、48 kHz WAV、卸载和删除。");
+
   task = await createLLMDownload(webURL);
   await waitTask(task.id, "succeeded", webURL);
   task = await createLLMLoad(webURL);
@@ -813,7 +868,7 @@ async function readDirSafe(dir) {
 
 try {
   await main();
-  console.log("阶段 2/3/4/5 真实本地集成验收全部通过。未运行真实 ASR、TTS 或 LLM。");
+  console.log("阶段 2/3/4/5/6 真实本地集成验收全部通过。未运行真实 ASR、TTS 或 LLM。");
 } finally {
   await stopWeb();
   await stopGo("SIGKILL");

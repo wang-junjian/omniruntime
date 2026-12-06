@@ -72,7 +72,16 @@ if (args[0] === "--write-manifest") {
     defaults: { num_threads: 1, context_size: 128, provider: "cpu" },
   };
   await writeFile(path.join(directory, "tiny-llm-fixture-gguf.json"), `${JSON.stringify(llmManifest, null, 2)}\n`, { mode: 0o600 });
-  console.log("已写入带真实大小和 SHA-256 的小文件 ASR/TTS/LLM fixture manifest。");
+  const mlxManifest = {
+    ...ttsManifest,
+    id: "tiny-tts-fixture-mlx",
+    name: "Tiny Local MLX TTS Fixture",
+    runtime: "mlx",
+    layout: "mlx-voxcpm2",
+    defaults: { num_threads: 1, provider: "metal" },
+  };
+  await writeFile(path.join(directory, "tiny-tts-fixture-mlx.json"), `${JSON.stringify(mlxManifest, null, 2)}\n`, { mode: 0o600 });
+  console.log("已写入带真实大小和 SHA-256 的小文件 ASR/TTS/LLM/MLX fixture manifest。");
   process.exit(0);
 }
 

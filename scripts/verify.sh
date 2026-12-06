@@ -36,6 +36,7 @@ mkdir -p "$LOG_DIR" "$MODEL_DIR" "$TASK_DIR" "$ARTIFACT_DIR" "$RUNTIME_DIR" "$MA
 cp "$ROOT_DIR/models/manifests/sensevoice-small-onnx.json" "$MANIFEST_DIR/"
 cp "$ROOT_DIR/models/manifests/kokoro-int8-multi-lang-v1_0-onnx.json" "$MANIFEST_DIR/"
 cp "$ROOT_DIR/models/manifests/qwen2.5-0.5b-instruct-q4_k_m-gguf.json" "$MANIFEST_DIR/"
+cp "$ROOT_DIR/models/manifests/voxcpm2-8bit-mlx.json" "$MANIFEST_DIR/"
 node "$ROOT_DIR/scripts/upstream-fixture.mjs" --write-manifest "$MANIFEST_DIR"
 
 cleanup() {
@@ -73,8 +74,10 @@ if [[ -n "$unformatted" ]]; then
   exit 1
 fi
 
-printf '[2/8] 运行 go test ./...\n'
+printf '[2/8] 运行 Go 和 Python worker 测试\n'
 go test ./...
+python3 -m py_compile workers/mlx-python/worker.py workers/mlx-python/voxcpm2.py
+python3 -m unittest discover -s workers/mlx-python -p '*_test.py' -v
 
 printf '[3/8] 运行 go vet ./...\n'
 go vet ./...
@@ -125,6 +128,8 @@ node "$ROOT_DIR/scripts/verify-flow.mjs" \
   --go-bin "$GO_BIN" \
   --fixture-worker-bin "$FIXTURE_WORKER_BIN" \
   --fixture-llama-bin "$FIXTURE_LLAMA_BIN" \
+  --mlx-python "$(command -v python3)" \
+  --mlx-worker-script "$ROOT_DIR/workers/mlx-python/worker.py" \
   --manifest-dir "$MANIFEST_DIR" \
   --model-dir "$MODEL_DIR" \
   --task-dir "$TASK_DIR" \
@@ -140,6 +145,6 @@ FLOW_PID=$!
 wait "$FLOW_PID"
 FLOW_PID=""
 
-printf '阶段 0/1/2/3/4/5 默认验收全部通过。Go=%s Web=http://127.0.0.1:%s Upstream=%s\n' "$GO_URL" "$WEB_PORT" "$UPSTREAM_URL"
-printf '全程使用本地小文件、fixture worker 和 fixture llama-server，没有访问公网或下载真实大模型；真实 ASR/TTS/LLM 由独立脚本验收。\n'
+printf '阶段 0/1/2/3/4/5/6 默认验收全部通过。Go=%s Web=http://127.0.0.1:%s Upstream=%s\n' "$GO_URL" "$WEB_PORT" "$UPSTREAM_URL"
+printf '全程使用本地小文件、ONNX/MLX fixture worker 和 fixture llama-server，没有访问公网或下载真实大模型；真实 ASR/TTS/LLM 由独立脚本验收。\n'
 SUCCEEDED=1

@@ -16,4 +16,8 @@ out/
 /data/artifacts/
 /data/runtime/
 /data/local/
+/.stage6/
+/.venv-mlx/
+__pycache__/
+*.py[cod]
 .DS_Store

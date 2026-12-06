@@ -142,6 +142,8 @@ start_services() {
     -runtime-dir "$ROOT_DIR/data/runtime" \
     -worker-binary "$ROOT_DIR/bin/omniruntime-worker" \
     -llama-binary "$ROOT_DIR/third_party/llama.cpp/llama-server" \
+    -mlx-python "$ROOT_DIR/.venv-mlx/bin/python" \
+    -mlx-worker-script "$ROOT_DIR/workers/mlx-python/worker.py" \
     > "$GO_LOG" 2>&1 &
   GO_PID=$!
   STARTED=1

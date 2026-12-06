@@ -140,7 +140,8 @@ function ModelRow({ model, activeTask, latestTask, operationPending, onDownload,
   const runtimeUnloading = model.runtime.status === "unloading";
   const supportedRuntime =
     ((model.manifest.capability === "asr" || model.manifest.capability === "tts") && model.manifest.runtime === "onnx") ||
-    (model.manifest.capability === "llm" && model.manifest.runtime === "gguf" && model.manifest.layout === "gguf-single-file");
+    (model.manifest.capability === "llm" && model.manifest.runtime === "gguf" && model.manifest.layout === "gguf-single-file") ||
+    (model.manifest.capability === "tts" && model.manifest.runtime === "mlx" && model.manifest.layout === "mlx-voxcpm2");
   const canLoad =
     supportedRuntime &&
     model.status === "downloaded" &&

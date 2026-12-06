@@ -1,8 +1,8 @@
 # OmniRuntime
 
-OmniRuntime 是本机 AI 模型运行时。当前实现阶段 0 契约、阶段 1 基础骨架、阶段 2 模型管理、阶段 3 真实 ASR 闭环、阶段 4 Kokoro TTS 和阶段 5 GGUF LLM。
+OmniRuntime 是本机 AI 模型运行时。当前实现阶段 0 契约、阶段 1 基础骨架、阶段 2 模型管理、阶段 3 真实 ASR 闭环、阶段 4 Kokoro TTS、阶段 5 GGUF LLM 和阶段 6 MLX TTS。
 
-服务可以读取真实 manifest，校验文件大小和 SHA-256，从 Hugging Face 或 ModelScope 下载固定 revision 文件，管理异步下载/加载/卸载/删除任务，并通过 SSE 发布进度。已加载的 ONNX ASR/TTS 模型通过独立 Go+cgo worker 调用 sherpa-onnx C API，支持 `POST /v1/audio/transcriptions`、`POST /v1/audio/speech` 和带 WAV 上传/播放的 Playground。主服务直接监督真实 llama-server，通过 `POST /v1/chat/completions` 提供 `stream:true` SSE。
+服务可以读取真实 manifest，校验文件大小和 SHA-256，从 Hugging Face 或 ModelScope 下载固定 revision 文件，管理异步下载/加载/卸载/删除任务，并通过 SSE 发布进度。已加载的 ONNX ASR/TTS 模型通过独立 Go+cgo worker 调用 sherpa-onnx C API，VoxCPM2 MLX 通过独立 Python worker 调用 MLX，二者复用 `POST /v1/audio/transcriptions`、`POST /v1/audio/speech` 和带 WAV 上传/播放的 Playground。主服务直接监督真实 llama-server，通过 `POST /v1/chat/completions` 提供 `stream:true` SSE。
 
 未配置真实后端时模型管理仍可用，load 返回 `worker_unavailable`。fixture worker 和独立 fixture llama-server 仅用于离线验收，返回带 `FIXTURE` 的确定性文本、测试 WAV 或流式聊天增量。
 
@@ -21,6 +21,7 @@ internal/llama        llama-server UNIX socket HTTP 和严格上游 SSE
 internal/artifact     UUID 输入/输出 artifact、完整性校验和输出租约
 internal/wav          严格 PCM WAV 解码、流式检查和 writer
 internal/httpapi      REST 和 SSE 路由
+workers/mlx-python    VoxCPM2 MLX Python worker 与 fixture
 models/manifests      模型 manifest
 docs                  设计、worker 协议和 OpenAPI
 scripts               可重复运行的验收脚本
@@ -33,7 +34,15 @@ web                   Next.js UI
 - Go 1.25 或更新版本。
 - Node.js 24 或更新版本。
 - pnpm 10 或更新版本。
-- 默认验收使用 Ruby 标准库解析 YAML。不需要安装 Ruby gem。
+- 默认验收使用 Ruby 标准库解析 YAML，并用系统 Python 3 运行 MLX fixture；不需要安装 MLX。
+- 真实 MLX 仅支持 macOS arm64，需要 Python 3.12 和 `workers/mlx-python/requirements.txt` 中的依赖。
+
+真实 VoxCPM2 环境可按以下方式准备，启动脚本会使用 `.venv-mlx/bin/python`，但不会自动安装这份依赖。
+
+```sh
+python3.12 -m venv .venv-mlx
+.venv-mlx/bin/python -m pip install -r workers/mlx-python/requirements.txt
+```
 
 ## 一条命令启动本地服务
 
@@ -67,7 +76,7 @@ scripts/stop-local.sh
 go run ./cmd/omniruntime
 ```
 
-这种方式不包含真实后端，load 返回 `worker_unavailable`，不能进行真实 ASR/TTS/LLM 推理。真实 ASR/TTS 需要执行 `scripts/fetch-sherpa-onnx.sh` 和 `scripts/build-onnx-worker.sh`，再提供 `-worker-binary bin/omniruntime-worker`。真实 GGUF LLM 需要执行 `scripts/fetch-llama-cpp.sh`，再提供 `-llama-binary third_party/llama.cpp/llama-server`。
+这种方式不包含真实后端，load 返回 `worker_unavailable`，不能进行真实 ASR/TTS/LLM 推理。真实 ASR/TTS 需要执行 `scripts/fetch-sherpa-onnx.sh` 和 `scripts/build-onnx-worker.sh`，再提供 `-worker-binary bin/omniruntime-worker`。真实 GGUF LLM 需要执行 `scripts/fetch-llama-cpp.sh`，再提供 `-llama-binary third_party/llama.cpp/llama-server`。真实 MLX 需要准备 `.venv-mlx`，再提供 `-mlx-python` 和 `-mlx-worker-script`。
 
 默认配置如下。
 
@@ -85,12 +94,14 @@ go run ./cmd/omniruntime
 | `-fixture-worker-binary` | 空 | ONNX fixture worker 可执行文件路径 |
 | `-llama-binary` | 空 | 真实 llama-server 可执行文件路径 |
 | `-fixture-llama-binary` | 空 | fixture llama-server 可执行文件路径 |
+| `-mlx-python` | 空 | MLX Python 可执行文件路径 |
+| `-mlx-worker-script` | 空 | MLX Python worker 脚本路径 |
 | `-max-concurrency` | `1` | 每实例并发推理数 |
 | `-queue-capacity` | `8` | 每实例排队推理请求数 |
 | `-huggingface-base-url` | `https://huggingface.co` | Hugging Face base URL |
 | `-modelscope-base-url` | `https://modelscope.cn` | ModelScope base URL |
 
-完整启动示例。真实推理要求先准备 `bin/omniruntime-worker` 和 `third_party/llama.cpp/llama-server`。
+完整启动示例。真实推理要求先准备 `bin/omniruntime-worker`、`third_party/llama.cpp/llama-server` 和可选的 `.venv-mlx`。
 
 ```sh
 go run ./cmd/omniruntime \
@@ -102,6 +113,8 @@ go run ./cmd/omniruntime \
   -runtime-dir data/runtime \
   -worker-binary bin/omniruntime-worker \
   -llama-binary third_party/llama.cpp/llama-server \
+  -mlx-python .venv-mlx/bin/python \
+  -mlx-worker-script workers/mlx-python/worker.py \
   -download-workers 1 \
   -task-queue-capacity 8
 ```
@@ -121,9 +134,9 @@ OMNIRUNTIME_API_URL=http://127.0.0.1:8080 pnpm dev
 
 打开 `http://127.0.0.1:3000`。
 
-- **我的模型**创建下载、加载、卸载和删除任务，显示活动任务进度、文件校验、运行状态和真实错误。支持 ONNX ASR/TTS 与 GGUF LLM，GGUF 模型标记 `stream:true 聊天`。
+- **我的模型**创建下载、加载、卸载和删除任务，显示活动任务进度、文件校验、运行状态和真实错误。支持 ONNX ASR/TTS、GGUF LLM 与 MLX TTS，GGUF 模型标记 `stream:true 聊天`。
 - **任务**列出持久化任务，支持取消 queued 或 running 任务。
-- **Playground**的 ASR 区域向已加载实例上传 16 kHz 单声道 16-bit PCM WAV，显示文本和实测耗时。独立 TTS 区域读取 manifest voices，提交最多 4096 code point 的文本和 0.25 至 4 的 speed，播放 WAV 并显示 output audio、queue、inference、total、实现和实例。
+- **Playground**的 ASR 区域向已加载实例上传 16 kHz 单声道 16-bit PCM WAV，显示文本和实测耗时。独立 TTS 区域读取 manifest voices，提交最多 4096 code point 的文本和 speed，播放 WAV 并显示 output audio、queue、inference、total、实现和实例。Kokoro 接受 0.25 至 4 的 speed，VoxCPM2 当前只接受 1。
 - 下载源缺省时选择唯一可用源。两个源都存在时使用 Hugging Face。
 - 删除前需要确认。已加载模型会先安全卸载。声明文件和该模型 partial 目录会删除，未知文件保留。
 
@@ -252,20 +265,21 @@ curl -N http://127.0.0.1:8080/api/events
 scripts/verify.sh
 ```
 
-默认验收不访问公网，也不下载真实大模型。它执行 gofmt 检查、`go test ./...`、`go vet ./...`、Go、fixture worker 与 fixture llama-server 构建、`pnpm lint`、`pnpm build` 和 OpenAPI YAML 引用检查。
+默认验收不访问公网，也不下载真实大模型。它执行 gofmt 检查、`go test ./...`、Python worker 语法与 6 个标准库单元测试、`go vet ./...`、Go、fixture worker 与 fixture llama-server 构建、`pnpm lint`、`pnpm build` 和 OpenAPI YAML 引用检查。
 
-Go 行为测试覆盖以下阶段 3/4/5 边界。
+Go 行为测试覆盖以下阶段 3/4/5/6 边界。
 
 - queue full、queue timeout 和 inference timeout 后的执行槽、输入和迟到输出清理时机。
 - worker crash、load 失败与取消后的 reap，以及调用方已取消的 unload 仍完成进程和请求清理。
 - multipart 重复、未知、未实现和超限字段，以及 speech 重复键、未知字段、文本、voice、speed、response_format 和 runtime_options。
 - UUID artifact 目录、SHA-256、worker 协议关联和严格 WAV chunk 解析。
 - TTS 损坏输出拒绝、输出采样率与 load 一致性、成功租约跨 unload、响应提前 EOF 和幂等清理。
+- MLX Python 的 Metal provider、两次同实例 48 kHz WAV、取消收敛与槽复用、活动推理卸载 Wait 和输出清理。
 - llama-server health/alias、真实/fixture 版本、原子进程记录、记录写失败 kill 加 Wait、重启身份核对和身份不符不误杀。
 - chat 首增量、两次同实例、queue full/timeout、首帧前后取消、总超时、写失败、崩溃和 fixture handler 退出前的槽保留。
 - 上游 SSE 任意 Read 分片、CRLF、多 data 行、初始 content:null、严格终态和 1 MiB 上限。
 
-脚本随后启动 Node 内置 HTTP 本地上游、真实 Go、fixture worker、独立 fixture llama-server 和 standalone 服务。集成测试覆盖以下行为。
+脚本随后启动 Node 内置 HTTP 本地上游、真实 Go、ONNX/MLX fixture worker、独立 fixture llama-server 和 standalone 服务。集成测试覆盖以下行为。
 
 - 首次异常断流后的有限重试和 Range 续传。
 - Hugging Face 和 ModelScope URL。
@@ -273,8 +287,9 @@ Go 行为测试覆盖以下阶段 3/4/5 边界。
 - 进程中断后的 `service_restarted` 与真实文件恢复。
 - fixture 常驻加载、两次同实例转写、真实 implementation 和耗时、非法 WAV、卸载与删除。
 - TTS fixture 下载和加载、两次同实例 24 kHz PCM16 WAV、严格 speech 参数错误、响应 SHA/指标和输出清理。
+- tiny MLX 下载、Python fixture 加载、两次同实例 48 kHz PCM16 WAV、卸载和输出清理。
 - tiny GGUF 下载、独立 fixture llama-server 加载、两次同实例 stream:true SSE、严格参数错误、首帧后取消、slots 收敛和槽复用。
-- standalone Playground、同源 ASR multipart、TTS JSON/WAV 和 LLM 流式转发。
+- standalone Playground、同源 ASR multipart、ONNX/MLX TTS JSON/WAV 和 LLM 流式转发。
 - 模型页、任务页、同源 API 和 SSE 转发。
 - 404、405、Allow 头和删除时保留未知文件。
 
@@ -394,3 +409,18 @@ scripts/verify-real-gguf-llm.sh
 脚本核对 491400032 字节和 manifest SHA-256，加载真实 llama-server，执行正常流、首增量后取消和第二次同实例流。取消检查通过进程记录中的短 UNIX socket 查询私有 `/slots`，要求唯一槽回到 `is_processing=false`，再验证执行槽复用。卸载后检查 PID 退出、进程记录和 socket 目录清理。
 
 默认验收不会运行真实 Qwen 脚本。fixture 成功不代表真实 LLM 已验收。实际结果只记录在 [阶段 5 验收记录](docs/acceptance/005-gguf-llm.md) 已运行的项目中。
+
+
+## 真实 VoxCPM2 MLX TTS 验收
+
+准备 `.venv-mlx` 和包含 `voxcpm2-8bit-mlx/` 的本地模型根目录后，运行独立脚本。
+
+```sh
+OMNIRUNTIME_REAL_MLX_MODEL_DIR=/path/to/models \
+OMNIRUNTIME_REAL_MLX_PYTHON=/path/to/python3.12 \
+scripts/verify-real-mlx-tts.sh
+```
+
+脚本不执行下载。Go 与 Python worker 重新校验固定 revision 下五个文件的大小和 SHA-256，加载真实 MLX 模型，执行两次同实例合成，要求 48 kHz 单声道 PCM16 非静音 WAV，检查响应 SHA-256、实例、`implementation=python` 和指标，并在卸载后确认 Python PID 退出、runtime stopped 和 artifact 清理。
+
+本次复用的模型总大小为 3,225,461,623 字节。真实结果、耗时和未评测边界见 [阶段 6 验收记录](docs/acceptance/006-mlx.md)。默认验收只运行标准库 MLX fixture，不导入 MLX，也不运行真实模型。

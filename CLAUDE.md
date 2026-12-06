@@ -2,11 +2,11 @@
 
 ## 当前范围
 
-当前交付包含阶段 0 契约、阶段 1 基础骨架、阶段 2 模型管理、阶段 3 真实 ASR 闭环、阶段 4 Kokoro TTS 和阶段 5 GGUF LLM。实现真实 HTTP 下载、断点续传、有限重试、取消、持久化任务、SSE、加载、卸载、删除、重启恢复、独立 worker ASR/TTS 推理、主服务直接监督的 llama-server 流式聊天、管理页面和独立 TTS Playground。
+当前交付包含阶段 0 契约、阶段 1 基础骨架、阶段 2 模型管理、阶段 3 真实 ASR 闭环、阶段 4 Kokoro TTS、阶段 5 GGUF LLM 和阶段 6 VoxCPM2 MLX TTS。实现真实 HTTP 下载、断点续传、有限重试、取消、持久化任务、SSE、加载、卸载、删除、重启恢复、独立 worker ASR/TTS 推理、主服务直接监督的 llama-server 流式聊天、管理页面和独立 TTS Playground。
 
-LLM 只实现 `POST /v1/chat/completions` 的真实 `stream:true` SSE。不要实现非流式聊天、Chat Playground、模型搜索、WebSocket 流、VAD、diarization、音频转码、音色克隆、流式 TTS、工具调用或多实例池。ONNX 加载与卸载通过真实 worker 协议完成；GGUF 由主服务直接管理 llama-server。未配置对应真实后端时返回 `worker_unavailable`，不假成功。
+LLM 只实现 `POST /v1/chat/completions` 的真实 `stream:true` SSE。不要实现非流式聊天、Chat Playground、模型搜索、WebSocket 流、VAD、diarization、音频转码、音色克隆、流式 TTS、工具调用或多实例池。ONNX 与 MLX 加载与卸载通过真实 worker 协议完成；GGUF 由主服务直接管理 llama-server。未配置对应真实后端时返回 `worker_unavailable`，不假成功。
 
-`docs/design.md` 定义产品方向。`tasks/005-gguf-llm.md` 定义当前验收范围。不要修改 `docs/design.md` 来扩大当前范围。
+`docs/design.md` 定义产品方向。`tasks/006-mlx.md` 定义当前验收范围。不要修改 `docs/design.md` 来扩大当前范围。
 
 ## 数据与架构
 
@@ -26,6 +26,7 @@ LLM 只实现 `POST /v1/chat/completions` 的真实 `stream:true` SSE。不要�
 - `cmd/omniruntime-worker` 是独立真实 Go+cgo worker，仅在 `sherpa_onnx && cgo` 标签下调用官方 C API。
 - `cmd/omniruntime-fixture-worker` 是独立 ONNX fixture worker，只接受 `implementation=fixture-only`。
 - `cmd/omniruntime-fixture-llama-server` 是独立 GGUF fixture llama-server，必须显式携带 `--fixture-only`，并实现 `/slots`。
+- `workers/mlx-python` 是独立 VoxCPM2 worker，真实实现只负责本地模型加载、推理、取消和 WAV 发布；`fixture-only` 只用 Python 标准库。Python 不拥有 Go 业务状态，不下载模型。
 - Go 只使用标准库。Web 不新增依赖，只读取同源 API。
 
 ## 真实性规则
@@ -115,7 +116,7 @@ OMNIRUNTIME_API_URL=http://127.0.0.1:8080 pnpm build
 
 standalone rewrites 在构建时固化 Go 地址。Go 地址变化后需要重新构建。
 
-真实 SenseVoice ASR、Kokoro TTS 和 Qwen GGUF LLM 是独立验收。默认验收不会运行它们。sherpa-onnx 使用官方 v2.0.3 完整 shared 包，no-tts 包虽导出符号但 native TTS 为不可用 stub。llama.cpp 固定 b13007、commit `8f50b1db9a53059029f35bb6ae0084c01cee7b0b` 和 macOS arm64 归档 SHA-256。
+真实 SenseVoice ASR、Kokoro TTS、Qwen GGUF LLM 和 VoxCPM2 MLX TTS 是独立验收。默认验收不会运行它们。sherpa-onnx 使用官方 v2.0.3 完整 shared 包，no-tts 包虽导出符号但 native TTS 为不可用 stub。llama.cpp 固定 b13007、commit `8f50b1db9a53059029f35bb6ae0084c01cee7b0b` 和 macOS arm64 归档 SHA-256。VoxCPM2 使用 `.venv-mlx` 和本地五文件 manifest，Python 进程 offline，真实验收不重复下载权重。
 
 ```sh
 scripts/verify-real-download.sh
@@ -125,6 +126,7 @@ scripts/fetch-llama-cpp.sh
 scripts/verify-real-onnx-asr.sh
 scripts/verify-real-onnx-tts.sh
 scripts/verify-real-gguf-llm.sh
+scripts/verify-real-mlx-tts.sh
 ```
 
 ## 交付要求

@@ -41,6 +41,8 @@ func run() error {
 	fixtureBinary := flag.String("fixture-worker-binary", "", "path to the fixture worker executable")
 	llamaBinary := flag.String("llama-binary", "", "path to the real llama-server executable")
 	fixtureLlamaBinary := flag.String("fixture-llama-binary", "", "path to the fixture llama-server executable")
+	mlxPython := flag.String("mlx-python", "", "path to the Python executable for MLX workers")
+	mlxWorkerScript := flag.String("mlx-worker-script", "", "path to the Python MLX worker script")
 	downloadWorkers := flag.Int("download-workers", 1, "number of concurrent task workers")
 	queueCapacity := flag.Int("task-queue-capacity", 8, "maximum queued tasks")
 	maxConcurrency := flag.Int("max-concurrency", 1, "maximum concurrent inference per instance")
@@ -70,6 +72,8 @@ func run() error {
 		FixtureBinary:      *fixtureBinary,
 		LlamaBinary:        *llamaBinary,
 		FixtureLlamaBinary: *fixtureLlamaBinary,
+		MLXPython:          *mlxPython,
+		MLXWorkerScript:    *mlxWorkerScript,
 		ModelDir:           *modelDir,
 		ArtifactDir:        *artifactDir,
 		RuntimeDir:         *runtimeDir,

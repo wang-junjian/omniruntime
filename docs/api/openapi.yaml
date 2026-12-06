@@ -437,8 +437,9 @@ paths:
         OpenAI 兼容非流式 TTS。当前只接受 UTF-8 JSON 并返回单声道 PCM16 WAV。
         `model`、`input`、`voice` 必填。input 不能全为空白或包含 NUL，最多 4096 个 Unicode code point。
         voice 必须来自模型 manifest 的 capabilities.voices。response_format 缺省为 wav，speed 缺省为 1。
-        speed 显式 null、非有限值或超出 0.25 至 4 都会拒绝。runtime_options 只接受缺省、null 或空对象。
-        重复键、未知字段和尾随 JSON 返回 invalid_request。成功响应通过 X-OmniRuntime-* 头返回实例和实测指标。
+        speed 显式 null、非有限值或超出 0.25 至 4 都会拒绝。VoxCPM2 当前只接受 speed=1。
+        runtime_options 只接受缺省、null 或空对象。重复键、未知字段和尾随 JSON 返回 invalid_request。
+        成功响应通过 X-OmniRuntime-* 头返回实例和实测指标。
       x-implementation-status: implemented
       requestBody:
         required: true
@@ -466,7 +467,7 @@ paths:
             X-OmniRuntime-Output-Audio-Ms:
               schema: { type: integer, minimum: 1 }
             X-OmniRuntime-Implementation:
-              schema: { type: string, enum: [sherpa-onnx, fixture-only] }
+              schema: { type: string, enum: [sherpa-onnx, python, fixture-only] }
             X-OmniRuntime-Sha256:
               schema: { type: string, pattern: "^[0-9a-f]{64}$" }
           content:

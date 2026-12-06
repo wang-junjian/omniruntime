@@ -56,6 +56,8 @@ type Config struct {
 	FixtureBinary      string
 	LlamaBinary        string
 	FixtureLlamaBinary string
+	MLXPython          string
+	MLXWorkerScript    string
 	ModelDir           string
 	ArtifactDir        string
 	RuntimeDir         string
@@ -87,6 +89,7 @@ type Instance struct {
 	ID             string
 	State          Status
 	Capability     manifest.Capability
+	Runtime        manifest.Runtime
 	Voices         map[string]int32
 	SampleRate     int
 	Process        *exec.Cmd
@@ -230,18 +233,20 @@ func (m *Manager) Load(ctx context.Context, model manifest.Manifest, options wor
 	idle := make(chan struct{})
 	close(idle)
 	instance := &Instance{
-		ModelID:    model.ID,
-		ID:         instanceID,
-		State:      StatusLoading,
-		Capability: model.Capability,
-		Voices:     make(map[string]int32, len(model.Capabilities.Voices)),
-		Listener:   listener,
-		backend:    instanceBackend{kind: backendWorkerV1},
-		Options:    options,
-		Resources:  resources,
-		ExecSem:    make(chan struct{}, m.config.MaxConcurrency),
-		Idle:       idle,
-		WaitDone:   make(chan struct{}),
+		ModelID:        model.ID,
+		ID:             instanceID,
+		State:          StatusLoading,
+		Capability:     model.Capability,
+		Runtime:        model.Runtime,
+		Voices:         make(map[string]int32, len(model.Capabilities.Voices)),
+		Listener:       listener,
+		backend:        instanceBackend{kind: backendWorkerV1},
+		Options:        options,
+		Resources:      resources,
+		Implementation: model.Implementation,
+		ExecSem:        make(chan struct{}, m.config.MaxConcurrency),
+		Idle:           idle,
+		WaitDone:       make(chan struct{}),
 	}
 	for _, voice := range model.Capabilities.Voices {
 		instance.Voices[voice.ID] = voice.SpeakerID
@@ -750,6 +755,15 @@ func (m *Manager) cancelInference(instance *Instance, targetRequestID string) {
 }
 
 func (m *Manager) workerFor(model manifest.Manifest) (string, error) {
+	if model.Runtime == manifest.RuntimeMLX {
+		if model.Capability != manifest.CapabilityTTS || model.Layout != "mlx-voxcpm2" || (model.Implementation != "python" && model.Implementation != "fixture-only") {
+			return "", &task.Error{Code: "capability_unsupported", Message: "MLX worker 只支持 VoxCPM2 TTS", ModelID: model.ID}
+		}
+		if m.config.MLXPython == "" || m.config.MLXWorkerScript == "" {
+			return "", &task.Error{Code: "worker_unavailable", Message: "未配置 MLX Python 或 worker 脚本", ModelID: model.ID}
+		}
+		return m.config.MLXPython, nil
+	}
 	switch model.Implementation {
 	case "sherpa-onnx":
 		if m.config.WorkerBinary == "" {
@@ -774,9 +788,16 @@ func resourcesFor(model manifest.Manifest, maxConcurrency int) (worker.Resources
 		}
 	}
 	if raw, ok := model.Defaults["provider"]; ok {
-		if err := json.Unmarshal(raw, &resources.Provider); err != nil || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) || resources.Provider != "cpu" {
-			return worker.Resources{}, &task.Error{Code: "capability_unsupported", Message: "当前只支持 CPU provider", ModelID: model.ID}
+		if err := json.Unmarshal(raw, &resources.Provider); err != nil || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+			return worker.Resources{}, &task.Error{Code: "invalid_request", Message: "defaults.provider 必须是字符串", ModelID: model.ID}
 		}
+	}
+	if model.Runtime == manifest.RuntimeMLX {
+		if resources.Provider != "metal" {
+			return worker.Resources{}, &task.Error{Code: "capability_unsupported", Message: "MLX 只支持 Metal provider", ModelID: model.ID}
+		}
+	} else if resources.Provider != "cpu" {
+		return worker.Resources{}, &task.Error{Code: "capability_unsupported", Message: "当前后端只支持 CPU provider", ModelID: model.ID}
 	}
 	return resources, nil
 }
@@ -816,12 +837,27 @@ func (m *Manager) startProcess(instance *Instance, executable string) error {
 		return err
 	}
 
-	cmd := exec.Command(executable,
+	arguments := []string{
 		"--instance-id", instance.ID,
 		"--model-root", modelRoot,
 		"--input-root", inputRoot,
 		"--runtime-root", runtimeRoot,
-	)
+	}
+	if instance.Runtime == manifest.RuntimeMLX {
+		arguments = append([]string{m.config.MLXWorkerScript}, arguments...)
+		if instance.Implementation == "fixture-only" {
+			arguments = append(arguments, "--fixture-only")
+		}
+	}
+	cmd := exec.Command(executable, arguments...)
+	if instance.Runtime == manifest.RuntimeMLX {
+		cmd.Env = append(os.Environ(),
+			"PYTHONNOUSERSITE=1",
+			"HF_HUB_OFFLINE=1",
+			"HF_DATASETS_OFFLINE=1",
+			"TRANSFORMERS_OFFLINE=1",
+		)
+	}
 	cmd.ExtraFiles = []*os.File{listenerFile}
 	cmd.Stderr = diagnostic
 	cmd.Stdout = diagnostic
@@ -869,7 +905,7 @@ func (m *Manager) waitReady(ctx context.Context, instance *Instance, model manif
 		health, err := instance.backend.worker.Health(healthCtx)
 		cancel()
 		if err == nil && health.ProtocolVersion == worker.ProtocolVersion && health.Status == "ready" &&
-			slices.Contains(health.Capabilities, string(model.Capability)) && slices.Contains(health.Runtimes, "onnx") &&
+			slices.Contains(health.Capabilities, string(model.Capability)) && slices.Contains(health.Runtimes, string(model.Runtime)) &&
 			slices.Contains(health.Implementations, model.Implementation) && health.QueueCapacity == 0 {
 			m.mu.Lock()
 			instance.Implementation = model.Implementation

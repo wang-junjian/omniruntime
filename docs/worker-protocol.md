@@ -1,6 +1,6 @@
 # OmniRuntime worker 协议 v1
 
-状态：阶段 5 已实现本机 HTTP/1.1 JSON 控制接口、ASR、非流式 TTS 和直接监督的 llama-server 流式聊天。worker v1 的 WebSocket 流接口仍为后续契约。
+状态：阶段 6 已实现本机 HTTP/1.1 JSON 控制接口、ONNX ASR/TTS、VoxCPM2 MLX 非流式 TTS 和直接监督的 llama-server 流式聊天。Python MLX worker 复用同一 worker v1 DTO 与 artifact 生命周期；worker v1 的 WebSocket 流接口仍为后续契约。
 
 ## 1. 目的与边界
 
@@ -202,7 +202,9 @@ health 同时报告进程存活、就绪状态和流接口能力。
 
 `manifest` 是主服务已经校验的完整 manifest。worker 仍需验证自身支持的 runtime、implementation、layout 和 capability。`model.path` 是该实例的模型目录。目录 artifact 的 `size_bytes` 是全部声明文件的总字节数。
 
-`result` 包含 `model_instance_id`、`capabilities` 和实际并发限制。重复 load 的语义见第 11 节。health 的 `capabilities` 声明进程支持的 ASR/TTS，load result 必须只返回当前 manifest 的 capability。TTS load result 另外返回实际 `sample_rate` 和 `num_speakers`；主服务要求采样率为正，speaker 数覆盖 manifest 中全部 `speaker_id`。当前 Kokoro 实测为 24000 Hz。
+`result` 包含 `model_instance_id`、`capabilities` 和实际并发限制。重复 load 的语义见第 11 节。health 的 `capabilities` 声明进程支持的 ASR/TTS，load result 必须只返回当前 manifest 的 capability。TTS load result 另外返回实际 `sample_rate` 和 `num_speakers`；主服务要求采样率为正，speaker 数覆盖 manifest 中全部 `speaker_id`。当前 Kokoro 为 24000 Hz，VoxCPM2 为 48000 Hz。
+
+MLX TTS 使用 `runtime=mlx`、`layout=mlx-voxcpm2`、真实 `implementation=python` 和 `provider=metal`。Python worker 在加载时重新校验全部声明模型文件，只允许本地模型目录；主服务设置 `PYTHONNOUSERSITE=1` 和 Hugging Face/Transformers offline 环境，worker 不执行模型下载。
 
 ### 6.3 `POST /v1/unload`
 
@@ -255,7 +257,7 @@ unload 只增加通用字段和 `wait_for_requests`。
 `standard_options` 只包含 OpenAI 或主服务公共 API 已定义的标准字段。模型扩展参数只放入 `runtime_options`。worker 不自行发明公共标准字段。
 本阶段 `language` 必须与 load 的 `language_hint` 一致，推理 `runtime_options` 只接受 null 或空对象。主服务计算公开响应的 `queue_ms`，worker 计算 `inference_ms`。
 
-TTS 复用同一个 `POST /v1/infer`，`capability` 为 `tts`，`input.text` 为原始文本，`input.artifacts` 为空。`standard_options` 包含 `response_format: "wav"`、manifest 中的 `voice` 和正数 `speed`。worker DTO 的 `speed` 是可缺省指针，但主服务发出的 TTS 请求总是显式携带 0.25 至 4 的值；worker 必须拒绝缺省、零和范围外数值。不使用流式、voice clone 或 per-request 扩展。
+TTS 复用同一个 `POST /v1/infer`，`capability` 为 `tts`，`input.text` 为原始文本，`input.artifacts` 为空。`standard_options` 包含 `response_format: "wav"`、manifest 中的 `voice` 和正数 `speed`。worker DTO 的 `speed` 是可缺省指针，但主服务发出的 TTS 请求总是显式携带 0.25 至 4 的值；worker 必须拒绝缺省、零和范围外数值。VoxCPM2 当前只接受 `default` 和 `speed=1`。不使用流式、voice clone 或 per-request 扩展。
 
 `input` 按 capability 使用对应字段。
 
