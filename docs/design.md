@@ -481,7 +481,6 @@ sherpa-onnx 可作为语音能力底座，覆盖 ASR、TTS、VAD、说话人相�
 - `docs/worker-protocol.md`：语言无关协议。
 - API 契约：OpenAPI 或等价 schema。
 - 第一批真实 manifest。
-- `tasks/001-foundation.md`：第一阶段任务与验收。
 
 ### 阶段 1：基础骨架
 
