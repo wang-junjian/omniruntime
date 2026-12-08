@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -17,6 +18,7 @@ import (
 	"github.com/wang-junjian/omniruntime/internal/model"
 	"github.com/wang-junjian/omniruntime/internal/runtime"
 	"github.com/wang-junjian/omniruntime/internal/task"
+	"github.com/wang-junjian/omniruntime/internal/worker"
 )
 
 type executorFunc func(context.Context, task.Job, task.ProgressFunc) error
@@ -55,6 +57,49 @@ func TestServiceSelectsDownloadProvider(t *testing.T) {
 	}
 	if _, err := fixture.service.CreateDownload("model-a", "other"); !isCode(err, "invalid_request") {
 		t.Errorf("invalid provider error = %v", err)
+	}
+}
+
+func TestServiceLoadUsesManifestLanguageHintEnum(t *testing.T) {
+	fixture := newServiceFixture(t)
+	for name, content := range map[string][]byte{
+		"nested/model.bin": alphaContent,
+		"tokens.txt":       betaContent,
+	} {
+		filename := filepath.Join(fixture.modelDir, "model-a", filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(filename), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filename, content, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	received := make(chan worker.LoadOptions, 2)
+	if err := fixture.tasks.Start(context.Background(), executorFunc(func(_ context.Context, job task.Job, _ task.ProgressFunc) error {
+		var options worker.LoadOptions
+		if err := json.Unmarshal(job.Options, &options); err != nil {
+			return err
+		}
+		received <- options
+		return nil
+	})); err != nil {
+		t.Fatal(err)
+	}
+	created, err := fixture.service.CreateLoad("model-a", control.LoadRequest{RuntimeOptions: json.RawMessage(`{"language_hint":"zh"}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitForTask(t, fixture.tasks, created.ID, task.StatusSucceeded)
+	select {
+	case options := <-received:
+		if options.LanguageHint != "zh" {
+			t.Errorf("LanguageHint = %q, want zh", options.LanguageHint)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("executor did not receive load options")
+	}
+	if _, err := fixture.service.CreateLoad("model-a", control.LoadRequest{RuntimeOptions: json.RawMessage(`{"language_hint":"en"}`)}); !isCode(err, "invalid_request") {
+		t.Fatalf("language outside manifest enum error = %v, want invalid_request", err)
 	}
 }
 
@@ -201,6 +246,9 @@ func serviceManifest() manifest.Manifest {
 		FileIntegrity: map[string]manifest.FileIntegrity{
 			"nested/model.bin": integrity(alphaContent),
 			"tokens.txt":       integrity(betaContent),
+		},
+		RuntimeOptionsSchema: map[string]manifest.RuntimeOptionSchema{
+			"language_hint": {Type: manifest.OptionString, Enum: []json.RawMessage{json.RawMessage(`"zh"`), json.RawMessage(`"auto"`)}},
 		},
 	}
 }

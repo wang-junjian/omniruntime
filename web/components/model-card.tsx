@@ -33,6 +33,7 @@ export function ModelCard({ model, activeTask, latestTask, operationPending, onE
   const supportedRuntime =
     ((model.manifest.capability === "asr" || model.manifest.capability === "tts") && model.manifest.runtime === "onnx") ||
     (model.manifest.capability === "llm" && model.manifest.runtime === "gguf" && ["gguf-single-file", "gguf-multimodal"].includes(model.manifest.layout)) ||
+    (model.manifest.capability === "asr" && model.manifest.runtime === "gguf" && model.manifest.layout === "gguf-asr-mmproj") ||
     (model.manifest.capability === "tts" && model.manifest.runtime === "mlx" && model.manifest.layout === "mlx-voxcpm2");
   const canLoad = supportedRuntime && model.status === "downloaded" && (model.runtime.status === "stopped" || model.runtime.status === "failed") && !active;
   const canUnload = runtimeReady && !active;

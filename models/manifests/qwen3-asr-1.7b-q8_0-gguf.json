@@ -1,0 +1,109 @@
+{
+  "id": "qwen3-asr-1.7b-q8_0-gguf",
+  "name": "Qwen3-ASR 1.7B Q8_0 GGUF（语音转写）",
+  "capability": "asr",
+  "runtime": "gguf",
+  "implementation": "llama.cpp",
+  "layout": "gguf-asr-mmproj",
+  "source": {
+    "huggingface": "ggml-org/Qwen3-ASR-1.7B-GGUF",
+    "revision": "3b2c29585c2180452ccb14d3b6b58127f352400d"
+  },
+  "files": [
+    "Qwen3-ASR-1.7B-Q8_0.gguf",
+    "mmproj-Qwen3-ASR-1.7B-Q8_0.gguf"
+  ],
+  "file_integrity": {
+    "Qwen3-ASR-1.7B-Q8_0.gguf": {
+      "size_bytes": 2165035232,
+      "sha256": "cd5f5ce9d7c9c03ff47d54d7f2726e63a39e61e3001640c5d08b6e4d3aed1e6d"
+    },
+    "mmproj-Qwen3-ASR-1.7B-Q8_0.gguf": {
+      "size_bytes": 355709376,
+      "sha256": "24eaf9a96fa94fe36ed0c1de68d44cccdb3f2229ee614e5b1b5bab951bc37883"
+    }
+  },
+  "capabilities": {
+    "streaming": false,
+    "languages": [
+      "zh",
+      "en",
+      "yue",
+      "ar",
+      "de",
+      "fr",
+      "es",
+      "pt",
+      "id",
+      "it",
+      "ko",
+      "ru",
+      "th",
+      "vi",
+      "ja",
+      "tr",
+      "hi",
+      "ms",
+      "nl",
+      "sv",
+      "da",
+      "fi",
+      "pl",
+      "cs",
+      "fil",
+      "fa",
+      "el",
+      "hu",
+      "mk",
+      "ro"
+    ],
+    "voice_clone": false
+  },
+  "defaults": {
+    "context_size": 8192,
+    "num_threads": 4,
+    "provider": "cpu"
+  },
+  "runtime_options_schema": {
+    "language_hint": {
+      "type": "string",
+      "enum": [
+        "zh",
+        "en",
+        "yue",
+        "ar",
+        "de",
+        "fr",
+        "es",
+        "pt",
+        "id",
+        "it",
+        "ko",
+        "ru",
+        "th",
+        "vi",
+        "ja",
+        "tr",
+        "hi",
+        "ms",
+        "nl",
+        "sv",
+        "da",
+        "fi",
+        "pl",
+        "cs",
+        "fil",
+        "fa",
+        "el",
+        "hu",
+        "mk",
+        "ro",
+        "auto"
+      ]
+    }
+  },
+  "resources": {
+    "disk_mb": 2404
+  },
+  "license": "Apache-2.0"
+}

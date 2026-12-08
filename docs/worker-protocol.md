@@ -1,6 +1,6 @@
 # OmniRuntime worker 协议 v1
 
-状态：阶段 7 已实现本机 HTTP/1.1 JSON 控制接口、ONNX ASR/TTS、VoxCPM2 MLX 非流式 TTS、直接监督的 llama-server 流式聊天和公开 GGUF LLM WebSocket 文本流。Python MLX worker 复用同一 worker v1 DTO 与 artifact 生命周期。worker v1 的 `/v1/stream` 仍未实现；第 15 节的公开接口不是 worker 适配层。
+状态：阶段 7 已实现本机 HTTP/1.1 JSON 控制接口、ONNX ASR/TTS、VoxCPM2 MLX 非流式 TTS、直接监督的 llama-server 流式聊天与 GGUF ASR 转写，以及公开 GGUF LLM WebSocket 文本流。Python MLX worker 复用同一 worker v1 DTO 与 artifact 生命周期。worker v1 的 `/v1/stream` 仍未实现；第 15 节的公开接口不是 worker 适配层。
 
 ## 1. 目的与边界
 
@@ -544,21 +544,22 @@ WebSocket 使用相同错误码。`error.error` 对象与 HTTP 错误结构一�
 
 ## 14. 直接 llama-server 边界
 
-GGUF LLM 不使用本文件定义的 worker v1 DTO。主服务直接拥有 llama-server 进程、上游 UNIX socket 和流式请求。`internal/llama` 只处理上游 HTTP 和 SSE，不拥有实例状态。
+GGUF LLM 和 GGUF ASR 不使用本文件定义的 worker v1 DTO。主服务直接拥有 llama-server 进程、上游 UNIX socket 和推理请求。`internal/llama` 只处理上游 HTTP 和 SSE，不拥有实例状态。
 
-- load 重新校验唯一 GGUF 文件，启动一个 llama-server，轮询 `/health`，并要求 `/v1/models` 的唯一 ID 等于实例 UUID。
+- load 重新校验 manifest 声明的 GGUF 文件，启动一个 llama-server，轮询 `/health`，并要求 `/v1/models` 的唯一 ID 等于实例 UUID。
 - 进程使用 `/tmp/omniruntime-<instance-uuid>/s.sock`、`--parallel 1` 和一个私有 `/slots` 端点。不得使用 `--no-slots`。
 - `cmd.Start` 成功后原子写入进程记录，再启动 Wait goroutine。记录写失败必须 kill 并同步 Wait。
 - 主服务重启严格读取进程记录，通过 `ps` 核对 executable、完整参数和唯一实例 alias。身份匹配才 kill 并等待退出；身份不符不得终止进程。
 - `POST /v1/chat/completions` 只支持公开 `stream: true`。主服务把已验证的 runtime 请求转换为独立上游 DTO，不增加内部 NDJSON、内部 SSE 或适配 worker。
 - `gguf-multimodal` 声明主 GGUF 与 mmproj 两个文件；加载时两者都重新校验，并向 llama-server 传入 `--mmproj` 和 `--reasoning off`，确保公开流返回正式回答而不是仅含上游 reasoning_content。user content 支持文本 part 与 PNG/JPEG base64 data URL，文本模型拒绝图片。
+- `gguf-asr-mmproj` 同样声明主 GGUF 与 mmproj 两个文件。公开 `POST /v1/audio/transcriptions` 把已验证的 16 kHz 单声道 PCM16 WAV 转为上游 multipart 请求。固定 `language_hint` 在公开请求省略 `language` 时作为上游语言，`auto` 不发送上游 `language` 字段。正常响应在返回前确认唯一槽空闲。错误或超时在后台确认槽空闲后释放执行槽、reservation 和输入 artifact。
 - 上游 SSE parser 校验实例 alias、单个 index 0 choice、首 assistant role、finish 和 `[DONE]` 顺序。首个 role chunk 允许 `content:null`，其他 content null 无效。
 - 主服务固定公开 ID、created 和 model，不转发上游 ID、`system_fingerprint`、timings、usage 或扩展字段。
 - 唯一上游读取 goroutine 拥有执行槽和 reservation。正常 `[DONE]` 前，以及取消、超时和写失败后的后台清理，都必须通过私有 `GET /slots` 确认唯一槽 `is_processing=false`。
 - `/slots` 的 transient 错误不能提前释放租约。进程 WaitDone 是停止轮询并收敛清理的另一最终边界。
 - unload 和 delete 先拒绝新 reservation，再 kill 加 Wait，最后等待实例 Idle。主服务重启从空 runtime map 开始，不自动加载或重放。
 
-llama-server 的 `/health`、`/v1/models`、`/v1/chat/completions` 和 `/slots` 是私有上游协议，不改变 worker v1 的兼容性。
+llama-server 的 `/health`、`/v1/models`、`/v1/chat/completions`、`/v1/audio/transcriptions` 和 `/slots` 是私有上游协议，不改变 worker v1 的兼容性。
 
 ## 15. 公开自定义 WebSocket 文本与图像流
 

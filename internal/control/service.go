@@ -176,10 +176,11 @@ func (s *Service) CreateLoad(modelID string, request LoadRequest) (task.View, er
 		return task.View{}, &task.Error{Code: "model_not_found", Message: "模型不存在", ModelID: modelID}
 	}
 	supportedONNX := (item.Capability == manifest.CapabilityASR || item.Capability == manifest.CapabilityTTS) && item.Runtime == manifest.RuntimeONNX
-	supportedGGUF := item.Capability == manifest.CapabilityLLM && item.Runtime == manifest.RuntimeGGUF && (item.Layout == manifest.LayoutGGUFSingleFile || item.Layout == manifest.LayoutGGUFMultimodal)
+	supportedGGUFLLM := item.Capability == manifest.CapabilityLLM && item.Runtime == manifest.RuntimeGGUF && (item.Layout == manifest.LayoutGGUFSingleFile || item.Layout == manifest.LayoutGGUFMultimodal)
+	supportedGGUFASR := item.Capability == manifest.CapabilityASR && item.Runtime == manifest.RuntimeGGUF && item.Layout == manifest.LayoutGGUFASR
 	supportedMLX := item.Capability == manifest.CapabilityTTS && item.Runtime == manifest.RuntimeMLX && item.Layout == "mlx-voxcpm2"
-	if !supportedONNX && !supportedGGUF && !supportedMLX {
-		return task.View{}, &task.Error{Code: "capability_unsupported", Message: "该模型不是受支持的 ONNX ASR/TTS、GGUF LLM 或 MLX TTS 模型", ModelID: modelID}
+	if !supportedONNX && !supportedGGUFLLM && !supportedGGUFASR && !supportedMLX {
+		return task.View{}, &task.Error{Code: "capability_unsupported", Message: "该模型不是受支持的 ONNX ASR/TTS、GGUF ASR/LLM 或 MLX TTS 模型", ModelID: modelID}
 	}
 	if rt := s.runtime.View(modelID); rt.Status == runtime.StatusReady {
 		return task.View{}, &task.Error{Code: "instance_conflict", Message: "模型已加载", ModelID: modelID}
@@ -303,8 +304,9 @@ func (s *Service) parseLoadOptions(item manifest.Manifest, raw json.RawMessage) 
 			return options, &task.Error{Code: "invalid_request", Message: "language_hint 必须是字符串", ModelID: item.ID}
 		}
 		valid := false
-		for _, language := range []string{"auto", "zh", "en", "ja", "ko", "yue"} {
-			if hint == language {
+		for _, enumValue := range item.RuntimeOptionsSchema["language_hint"].Enum {
+			var language string
+			if err := json.Unmarshal(enumValue, &language); err == nil && hint == language {
 				valid = true
 				break
 			}

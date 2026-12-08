@@ -117,6 +117,9 @@ func serve(config fixtureConfig) error {
 	mux.HandleFunc("POST /v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
 		serveFixtureChat(w, r, config.alias, &processing)
 	})
+	mux.HandleFunc("POST /v1/audio/transcriptions", func(w http.ResponseWriter, r *http.Request) {
+		serveFixtureTranscription(w, r, config.alias, &processing)
+	})
 	mux.HandleFunc("GET /slots", func(w http.ResponseWriter, _ *http.Request) {
 		writeFixtureJSON(w, []map[string]any{{"id": 0, "is_processing": processing.Load()}})
 	})

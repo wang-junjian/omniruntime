@@ -451,6 +451,11 @@ func newSpeechRequest(t *testing.T) SpeechRequest {
 
 func newTranscriptionRequest(t *testing.T, store *artifact.Store) TranscriptionRequest {
 	t.Helper()
+	return newTranscriptionRequestWithAudio(t, store, testWAV())
+}
+
+func newTranscriptionRequestWithAudio(t *testing.T, store *artifact.Store, audio []byte) TranscriptionRequest {
+	t.Helper()
 	id, err := artifact.NewRequestID()
 	if err != nil {
 		t.Fatal(err)
@@ -459,7 +464,7 @@ func newTranscriptionRequest(t *testing.T, store *artifact.Store) TranscriptionR
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := staged.Write(testWAV()); err != nil {
+	if _, err := staged.Write(audio); err != nil {
 		t.Fatal(err)
 	}
 	ref, err := staged.Commit()

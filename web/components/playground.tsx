@@ -53,7 +53,7 @@ export function Playground() {
         <div className="border-y border-line bg-panel px-5 py-12">
           <h2 className="text-sm font-semibold text-ink">没有已加载的 ASR 模型</h2>
           <p className="mt-2 text-sm leading-6 text-muted">
-            请先到 <Link href="/" className="text-steel underline">我的模型</Link> 下载并加载一个 ONNX ASR 模型。
+            请先到 <Link href="/" className="text-steel underline">我的模型</Link> 下载并加载一个 ONNX 或 GGUF ASR 模型。
           </p>
         </div>
       ) : null}

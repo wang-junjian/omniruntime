@@ -35,10 +35,14 @@ type instanceBackend struct {
 }
 
 func isDirectLlama(model manifest.Manifest) bool {
-	return model.Capability == manifest.CapabilityLLM && model.Runtime == manifest.RuntimeGGUF && (model.Layout == manifest.LayoutGGUFSingleFile || model.Layout == manifest.LayoutGGUFMultimodal)
+	if model.Runtime != manifest.RuntimeGGUF {
+		return false
+	}
+	return model.Capability == manifest.CapabilityLLM && (model.Layout == manifest.LayoutGGUFSingleFile || model.Layout == manifest.LayoutGGUFMultimodal) ||
+		model.Capability == manifest.CapabilityASR && model.Layout == manifest.LayoutGGUFASR
 }
 
-func (m *Manager) loadLlama(ctx context.Context, model manifest.Manifest, instanceID string) (View, error) {
+func (m *Manager) loadLlama(ctx context.Context, model manifest.Manifest, instanceID string, options worker.LoadOptions) (View, error) {
 	m.mu.Lock()
 	if m.closing {
 		m.mu.Unlock()
@@ -63,7 +67,7 @@ func (m *Manager) loadLlama(ctx context.Context, model manifest.Manifest, instan
 		return View{}, mapWorkerError(err, model.ID)
 	}
 	mmprojFile := ""
-	if model.Layout == manifest.LayoutGGUFMultimodal {
+	if model.Layout == manifest.LayoutGGUFMultimodal || model.Layout == manifest.LayoutGGUFASR {
 		mmprojFile, err = worker.ResolveModelFile(m.config.ModelDir, model.ID, model.Files[1], model.FileIntegrity[model.Files[1]])
 		if err != nil {
 			return View{}, mapWorkerError(err, model.ID)
@@ -88,7 +92,7 @@ func (m *Manager) loadLlama(ctx context.Context, model manifest.Manifest, instan
 	close(idle)
 	instance := &Instance{
 		ModelID: model.ID, ID: instanceID, State: StatusLoading, Capability: model.Capability,
-		Voices: make(map[string]int32), Resources: resources, ExecSem: make(chan struct{}, 1), Idle: idle, WaitDone: make(chan struct{}),
+		Voices: make(map[string]int32), Options: options, Resources: resources, ExecSem: make(chan struct{}, 1), Idle: idle, WaitDone: make(chan struct{}),
 		backend: instanceBackend{
 			kind: backendLlama, socketDir: socketDir,
 			processRecordPath: filepath.Join(m.config.RuntimeDir, "process", instanceID+".json"),
@@ -138,7 +142,7 @@ func (m *Manager) llamaExecutable(model manifest.Manifest) (string, bool, error)
 		}
 		return m.config.FixtureLlamaBinary, true, nil
 	default:
-		return "", false, &task.Error{Code: "capability_unsupported", Message: "不支持的 GGUF LLM 实现", ModelID: model.ID}
+		return "", false, &task.Error{Code: "capability_unsupported", Message: "不支持的 GGUF 实现", ModelID: model.ID}
 	}
 }
 

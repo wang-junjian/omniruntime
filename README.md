@@ -2,7 +2,7 @@
 
 OmniRuntime 是本机 AI 模型运行时。当前实现阶段 0 契约、阶段 1 基础骨架、阶段 2 模型管理、阶段 3 真实 ASR 闭环、阶段 4 Kokoro TTS、阶段 5 GGUF LLM、阶段 6 MLX TTS 和阶段 7 自定义流式管道。
 
-服务可以读取真实 manifest，校验文件大小和 SHA-256，从 Hugging Face 或 ModelScope 下载固定 revision 文件，管理异步下载/加载/卸载/删除任务，并通过 SSE 发布进度。已加载的 ONNX ASR/TTS 模型通过独立 Go+cgo worker 调用 sherpa-onnx C API，VoxCPM2 MLX 通过独立 Python worker 调用 MLX，二者复用 `POST /v1/audio/transcriptions`、`POST /v1/audio/speech` 和带 WAV 上传/播放的 Playground。主服务直接监督真实 llama-server，通过 `POST /v1/chat/completions` 提供 `stream:true` SSE，并通过 `GET /v1/audio/stream` 提供带 Credit 背压的 WebSocket 文本流。
+服务可以读取真实 manifest，校验文件大小和 SHA-256，从 Hugging Face 或 ModelScope 下载固定 revision 文件，管理异步下载/加载/卸载/删除任务，并通过 SSE 发布进度。已加载的 ONNX ASR/TTS 模型通过独立 Go+cgo worker 调用 sherpa-onnx C API，VoxCPM2 MLX 通过独立 Python worker 调用 MLX，二者复用 `POST /v1/audio/transcriptions`、`POST /v1/audio/speech` 和带 WAV 上传/播放的 Playground。主服务直接监督真实 llama-server，通过 `POST /v1/chat/completions` 提供 `stream:true` SSE，通过 `POST /v1/audio/transcriptions` 提供带 mmproj 的 GGUF ASR 转写，并通过 `GET /v1/audio/stream` 提供带 Credit 背压的 WebSocket 文本流。
 
 未配置真实后端时模型管理仍可用，load 返回 `worker_unavailable`。fixture worker 和独立 fixture llama-server 仅用于离线验收，返回带 `FIXTURE` 的确定性文本、测试 WAV 或流式聊天增量。
 
@@ -77,7 +77,7 @@ scripts/stop-local.sh
 go run ./cmd/omniruntime
 ```
 
-这种方式不包含真实后端，load 返回 `worker_unavailable`，不能进行真实 ASR/TTS/LLM 推理。真实 ASR/TTS 需要执行 `scripts/fetch-sherpa-onnx.sh` 和 `scripts/build-onnx-worker.sh`，再提供 `-worker-binary bin/omniruntime-worker`。真实 GGUF LLM 需要执行 `scripts/fetch-llama-cpp.sh`，再提供 `-llama-binary third_party/llama.cpp/llama-server`。真实 MLX 需要准备 `.venv-mlx`，再提供 `-mlx-python` 和 `-mlx-worker-script`。
+这种方式不包含真实后端，load 返回 `worker_unavailable`，不能进行真实 ASR/TTS/LLM 推理。真实 ONNX ASR/TTS 需要执行 `scripts/fetch-sherpa-onnx.sh` 和 `scripts/build-onnx-worker.sh`，再提供 `-worker-binary bin/omniruntime-worker`。真实 GGUF ASR/LLM 需要执行 `scripts/fetch-llama-cpp.sh`，再提供 `-llama-binary third_party/llama.cpp/llama-server`。真实 MLX 需要准备 `.venv-mlx`，再提供 `-mlx-python` 和 `-mlx-worker-script`。
 
 默认配置如下。
 

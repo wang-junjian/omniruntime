@@ -41,6 +41,7 @@ const (
 const (
 	LayoutGGUFSingleFile = "gguf-single-file"
 	LayoutGGUFMultimodal = "gguf-multimodal"
+	LayoutGGUFASR        = "gguf-asr-mmproj"
 	InputText            = "text"
 	InputImage           = "image"
 )
@@ -223,6 +224,11 @@ func (m Manifest) validate() error {
 	}
 	if m.Layout == LayoutGGUFSingleFile && (len(m.Files) != 1 || path.Ext(m.Files[0]) != ".gguf") {
 		return errors.New("gguf-single-file layout requires exactly one .gguf file")
+	}
+	if m.Layout == LayoutGGUFASR {
+		if m.Capability != CapabilityASR || m.Runtime != RuntimeGGUF || len(m.Files) != 2 || path.Ext(m.Files[0]) != ".gguf" || path.Ext(m.Files[1]) != ".gguf" {
+			return errors.New("gguf-asr-mmproj layout requires an ASR GGUF model and one mmproj .gguf file")
+		}
 	}
 	if m.Layout == LayoutGGUFMultimodal {
 		if m.Capability != CapabilityLLM || m.Runtime != RuntimeGGUF || len(m.Files) != 2 || path.Ext(m.Files[0]) != ".gguf" || path.Ext(m.Files[1]) != ".gguf" {

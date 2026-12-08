@@ -203,7 +203,7 @@ func (m *Manager) Load(ctx context.Context, model manifest.Manifest, options wor
 		return View{}, fmt.Errorf("generate instance ID: %w", err)
 	}
 	if isDirectLlama(model) {
-		return m.loadLlama(ctx, model, instanceID)
+		return m.loadLlama(ctx, model, instanceID, options)
 	}
 	executable, err := m.workerFor(model)
 	if err != nil {
@@ -489,6 +489,9 @@ func (m *Manager) runInference(ctx context.Context, modelID string, request work
 	request.InstanceID = instance.ID
 	request.Deadlines = worker.Deadlines{
 		QueueTimeoutMS: m.config.QueueTimeout.Milliseconds(), InferenceTimeoutMS: m.config.InferTimeout.Milliseconds(),
+	}
+	if instance.backend.kind == backendLlama {
+		return m.runLlamaInference(ctx, lease, instance, queueMS, request)
 	}
 	rpcDone := make(chan inferenceOutcome, 1)
 	go func() {

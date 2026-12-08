@@ -475,9 +475,11 @@ paths:
       summary: 创建语音识别
       description: |
         OpenAI 兼容 ASR。首版只支持 16 kHz 单声道 16-bit PCM WAV。
+        `model` 可引用已加载的 ONNX ASR 或带 mmproj 的 GGUF ASR。
         `response_format` 支持 `json`、`text`、`verbose_json`。
         `verbose_json` 额外返回 `runtime_metrics` 对象，包含 request_id、model_instance_id、input_audio_ms、queue_ms、inference_ms、total_ms 和 implementation。
         `language` 必须与加载时的 `language_hint` 一致。auto 实例只接受空值或 auto。
+        固定语言实例省略 `language` 时使用加载值。
         推理时的 `runtime_options` 只接受缺省、null 或空对象。
         prompt、temperature、timestamps、srt、vtt、VAD、diarization、stream 和未知 multipart 字段会返回错误。
       x-implementation-status: implemented
@@ -1100,7 +1102,7 @@ components:
           type: integer
           format: int64
           minimum: 0
-          description: worker 实际推理耗时。
+          description: worker 或 llama-server 实际推理耗时。
         total_ms:
           type: integer
           format: int64
@@ -1108,7 +1110,7 @@ components:
           description: 主服务收到 multipart 请求后的端到端耗时。
         implementation:
           type: string
-          enum: [sherpa-onnx, fixture-only]
+          enum: [sherpa-onnx, llama.cpp, fixture-only]
     TranscriptionResponse:
       type: object
       required: [text]

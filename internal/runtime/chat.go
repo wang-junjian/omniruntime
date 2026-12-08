@@ -166,7 +166,7 @@ func (m *Manager) Chat(ctx context.Context, request ChatRequest) (*ChatStream, C
 	if err != nil {
 		requestErr := m.llamaHeaderError(instance, streamCtx, err)
 		cancel()
-		go m.releaseLlamaLeaseAfterSlots(instance, lease)
+		go m.releaseLlamaLeaseAfterSlots(instance, lease, nil)
 		return nil, ChatMetadata{}, requestErr
 	}
 	stream := &ChatStream{
@@ -235,9 +235,9 @@ func (m *Manager) sendLlamaDelta(stream *ChatStream, delta ChatDelta) error {
 	}
 }
 
-func (m *Manager) releaseLlamaLeaseAfterSlots(instance *Instance, lease *executionLease) {
+func (m *Manager) releaseLlamaLeaseAfterSlots(instance *Instance, lease *executionLease, cleanup func()) {
 	_ = m.waitLlamaSlotIdle(context.Background(), instance)
-	lease.release(nil)
+	lease.release(cleanup)
 }
 
 func (m *Manager) waitLlamaSlotIdle(ctx context.Context, instance *Instance) error {
@@ -294,5 +294,5 @@ func (m *Manager) llamaRequestError(instance *Instance, ctx context.Context, err
 	if errors.As(err, &upstreamErr) {
 		return &task.Error{Code: "inference_failed", Message: upstreamErr.Message, ModelID: instance.ModelID}
 	}
-	return &task.Error{Code: "inference_failed", Message: "llama-server 流式推理失败", ModelID: instance.ModelID}
+	return &task.Error{Code: "inference_failed", Message: "llama-server 推理失败", ModelID: instance.ModelID}
 }
